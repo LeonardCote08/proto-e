@@ -15,12 +15,18 @@ const CFG = {
   lmin: 0.02,    // min edge length (remodeling)
   lmax: 0.2,     // max edge length (remodeling)
   C:    1,       // circularity index (couples target area and perimeter)
-  ka:   1e6,     // area stiffness (penalizes A ≠ A0)
+  ka:   1e5,     // area stiffness — back to PolyHoop default (était 1e6, trop rigide).
+                 // Pour que la jointure puisse s'étendre au contact, le polygone doit
+                 // pouvoir se déformer. Ratio kh/ka ~1 est le régime "tissue".
   kl:   1e4,     // edge contractility (penalizes stretch ≠ rest)
   gam:  1e3,     // line tension (penalizes total perimeter)
   kb:   0,       // bending stiffness (off for now)
   kr:   1e7,     // repulsion stiffness (overlap → push apart) — original PolyHoop default
-  kh:   0,       // adhesion OFF — sliding by repulsion only (PolyHoop Fig 2B)
+  kh:   1e5,     // adhesion — assez fort pour retenir contact après drag release.
+                 //   Ratio kh/ka = 1 (régime tissue PolyHoop). Force per vert au pic ~1000.
+                 //   Avec ka=1e5 (souple), le polygone se déforme au contact au lieu de
+                 //   snap-back. L'extension de jointure vient de la modulation l0 +
+                 //   souplesse du polygone — pas juste de la traction.
   sh:   0.01,    // adhesion hardening zone
   ss:   0.01,    // adhesion softening zone
   mu:   0,       // dynamic friction (off for now)
@@ -28,6 +34,18 @@ const CFG = {
   cc:   30,      // collision damping rate
   dt:   1e-4,    // timestep
   substeps: 300, // substeps per rendered frame
+
+  // ─── Mécanismes expérimentaux (défaut OFF = comportement actuel ; togglables) ───
+  // Pilotés par le bench headless pour mesurer Brique 0/2. Le navigateur reste identique
+  // tant qu'ils sont à false/0 ; Léonard peut les activer pour les sentir aussi.
+  intentLocalized: false, // mécanisme 2 : intent appliqué aux verts EN CONTACT seulement,
+                          //   force totale préservée (chaque vert de contact reçoit
+                          //   ×n/contactCount). Même accél centroïde, distribution localisée
+                          //   → "la créature se hale par sa surface qui touche".
+  intentVRef:      0,     // B2 force-vitesse : si >0, intent ×= 1/(1+v/intentVRef). La traction
+                          //   FAIBLIT quand v monte (frein négatif → plafonne la vitesse de glisse).
+  dampVRef:        0,     // B2 amorti conditionnel : si >0, cv ×= 1/(1+v/dampVRef). L'amorti
+                          //   CHUTE quand v monte (gagné par la vitesse → glisse préservée).
 };
 
 let SCALE = 200;           // simulation units → pixels (adjustable via scroll)
@@ -43,6 +61,76 @@ const INTER_EYE = 0.15;    // espacement arclength entre yeux voisins (~14° d'a
 
 // ─── Background (modifiable à la main) ───
 const BG_R = 8, BG_G = 10, BG_B = 14; // dark by default. Bump pour éclaircir, ajoute du B pour bleuter, etc.
+
+// ─── Wander tuning (modifiables à la main) — étape 3a ───
+const WANDER_FORCE        = 0;     // 0 pour le banc Brique 0 (Web) : isoler l'intent clavier
+                                   //   stable, pas le wander bruité. Pilote aux flèches
+                                   //   (INTENT_FORCE=100). Re-bumper à 5 pour réactiver
+                                   //   l'autonomie après le test.
+const WANDER_DISTANCE     = 0.3;   // Reynolds circle center distance (world units)
+const WANDER_RADIUS       = 0.1;   // Reynolds circle jitter radius
+const WANDER_THETA_STEP   = 0.15;  // max angular change per frame (radians)
+const WANDER_GAIN_RISE    = 0.08;  // EMA rate quand stim monte (excitation rapide)
+const WANDER_GAIN_DECAY   = 0.015; // EMA rate quand stim baisse (calme lent)
+const WANDER_GAIN_FLOOR   = 0.05;  // gain ne descend jamais sous ça (micro-mouvements)
+const STIM_BASE           = 0.05;  // niveau résiduel quand rien ne stimule (= floor)
+const STIM_CONTACT_BUMP   = 0.5;     // 0.a — désactivé (était 0.5).
+                                   //   Le contact synchronisait les gains des deux créatures
+                                   //   (bump simultané) → renforçait block drift par construction.
+                                   //   Test : observer si l'asymétrie EMA naturelle (driftSeed
+                                   //   indépendants des Perlin) suffit à produire du sliding.
+const SLIDE_DELAY         = 60;    // frames pour s_face rattraper le velocity heading.
+                                   // CONSTANT (pas couplé au gain) — référence main: attraction
+                                   // au "default salience" est constante (≈ 0.008 rad/frame).
+                                   // Seul un gaze target high-salience accélérait sur main, et
+                                   // on n'a pas de gaze targets en 3a.
+const WANDER_VEL_THRESHOLD = 0.05; // |vel| sous lequel l'attraction velocity-→-sFace est OFF
+const SFACE_DRIFT_RATE_CALM = 0.005; // drift Perlin de sFace par frame max QUAND CALME.
+                                     // Scale linéairement vers 0 quand gain→1 (alert).
+                                     // Logique : créature calme = drift erre/balaie le contour;
+                                     // créature alerte = attraction velocity domine, drift suppressed.
+                                     // Réf Web : compense l'absence de multi-source attraction (Step 3a
+                                     // n'a que la velocity comme signal — découplage via drift au calme).
+
+// ─── Step 3b — contact-as-rail tuning (modifiables à la main) ───
+const INTENT_BOOST_CONTACT = 1.5;  // multiplier sur intent quand en contact (rail privilégié)
+const INTENT_FORCE_FREE    = 1.0;  // multiplier en libre (baseline, pas pénalisé — l'asymétrie
+                                   //   économique est dans le boost en contact, pas dans le penalty)
+const CV_CONTACT_MULT      = 0.3;  // damping réduit aux verts en contact (cv_local = 3 vs 10)
+                                   //   → préserve le momentum tangentiel → fronde au détachement
+const ROT_DAMP             = 20;   // damping de la vitesse angulaire du polygone autour de son
+                                   //   centroïde. Sur main, l'orientation était implicitement
+                                   //   fixée par le réseau bilateral+cross-bridges. PolyHoop n'a
+                                   //   pas ça → polygone pivote librement → dimer rotation (deux
+                                   //   créatures liées par adhésion pivotent ensemble autour du
+                                   //   joint au lieu que l'une slide sur l'autre).
+                                   //   À 20 (vs 5 initial), suppression forte de la rotation
+                                   //   individuelle, ce qui devrait aussi tuer la rotation dimère.
+const L0_CONTACT_MULT      = 1.30; // les edges adjacents aux verts en contact relâchent leur
+                                   //   longueur de repos de +30% → membrane locale s'allonge →
+                                   //   plus de verts entrent dans la zone d'adhésion → cascade
+                                   //   géométrique. "La chair s'épouse à l'autre", pas tirée.
+const L0_LERP_RATE         = 0.1;  // transition douce du l0 modulé (ON et OFF), évite snap
+
+// ─── Stage 0 diagnostic — wander formulation toggle ───
+// Stage 0a : USE_ABP_WANDER = false + CFG.kh = 0 (test Reynolds isolé)
+// Stage 0b : USE_ABP_WANDER = true  + CFG.kh = 0 (test ABP isolé)
+// Comparaison post-Stage0 → diagnostic du mécanisme dominant.
+const USE_ABP_WANDER     = false;  // false = Reynolds (current), true = ABP director.
+                                   //   Reynolds : direction biaisée par velocity (feedback)
+                                   //   ABP : direction = director angle, indépendant de velocity
+const DIRECTOR_DIFFUSION = 0.005;  // rad/frame max, rotational noise du director ABP.
+                                   //   Persistence length ~ v₀ / Dr.
+                                   //   À 0.005 et v₀ ~0.3 wu/sec : τ_p ~ 1.5 sec (Web 1).
+
+// ─── Étape 1 — Quenched heterogeneity au spawn (modifiables à la main) ───
+// Chaque créature tire ses propres facteurs intrinsèques au spawn, brisant la
+// symétrie particule-particule structurellement. Aligné avec "lignées,
+// individualité" — opérationnalisation d'un principe déjà déclaré.
+// Recherche prédit ratio v₀ ~2 nécessaire pour effet visible → spread ±30%.
+const HETERO_V0_SPREAD = 0.6;      // ±30% sur v₀ (facteur propulsion par créature)
+const HETERO_DR_SPREAD = 0.4;      // ±20% sur Dr (agilité rotationnelle)
+const HETERO_KH_SPREAD = 0.6;      // ±30% sur kh (collante / fuyante)
 
 let ensemble;
 let selectedIdx = -1;
@@ -227,9 +315,34 @@ class Ensemble {
       const offset = startOffset + i * INTER_EYE;
       poly.eyes.push({
         s: (sFace + offset + 1) % 1,
+        sOffset: offset, // position relative à sFace ; eye.s = (sFace + sOffset) % 1
         blinkOffset: (Math.random() - 0.5) * 0.06, // ±0.03 progress jitter
       });
     }
+
+    // Étape 3a — état wander baseline.
+    // wanderTheta : drift angulaire pour le random walk Reynolds
+    // wanderGain  : niveau de "vivacité" de la créature, mis à jour via EMA asymétrique
+    //               (excitation rapide RISE, calme lent DECAY). Start un peu actif.
+    // wanderForceX/Y : recalculée une fois par draw frame dans updateWander(), appliquée
+    //               uniform per-vertex à chaque substep dans step().
+    // vInContact   : flag per-vert que computeInteractions met à true pour les paires
+    //               non-self actives. Lu en début de frame suivante pour contact-as-stim.
+    poly.wanderTheta = Math.random() * Math.PI * 2;
+    poly.directorAngle = Math.random() * Math.PI * 2; // ABP director (Stage 0b)
+    poly.wanderGain = 0.3;
+    poly.wanderForceX = 0;
+    poly.wanderForceY = 0;
+    poly.driftSeed = Math.random() * 1000; // phase offset pour drift Perlin de sFace
+    poly.vInContact = new Array(poly.n).fill(false);
+    poly.l0_base = [...poly.l0]; // snapshot des longueurs de repos pour modulation 3b
+
+    // Étape 1 — quenched heterogeneity : "personnalité" intrinsèque par créature.
+    // v0Factor (vitesse de croisière), DrFactor (agilité rotationnelle), khFactor
+    // (collante/fuyante). Brisure de symétrie particule-particule structurelle.
+    poly.v0Factor = 1.0 + HETERO_V0_SPREAD * (Math.random() - 0.5); // ~0.7 à ~1.3
+    poly.DrFactor = 1.0 + HETERO_DR_SPREAD * (Math.random() - 0.5); // ~0.8 à ~1.2
+    poly.khFactor = 1.0 + HETERO_KH_SPREAD * (Math.random() - 0.5); // ~0.7 à ~1.3
 
     this.polygons.push(poly);
   }
@@ -331,6 +444,16 @@ class Ensemble {
       const L0 = poly.perimeter0();
       const ls = L0 / Math.sqrt(4 * Math.PI * poly.A0 / CFG.C);
 
+      // B2 — amorti conditionnel : cv CHUTE quand la vitesse du centroïde monte (l'amorti
+      //   faible est gagné par la vitesse, atteinte seulement par contact). OFF si 0.
+      let dampFalloff = 1;
+      if (CFG.dampVRef > 0) {
+        let vx = 0, vy = 0;
+        for (let i = 0; i < n; i++) { vx += poly.vvx[i]; vy += poly.vvy[i]; }
+        const v = Math.sqrt(vx * vx + vy * vy) / n;
+        dampFalloff = 1 / (1 + v / CFG.dampVRef);
+      }
+
       for (let i = n - 1, k = i - 1, j = 0; j < n; k = i, i = j++) {
         const e1x = poly.vx[i] - poly.vx[k];
         const e1y = poly.vy[i] - poly.vy[k];
@@ -359,9 +482,11 @@ class Ensemble {
         poly.vax[i] += -CFG.gam * (e1x / l1 - e2x / l2);
         poly.vay[i] += -CFG.gam * (e1y / l1 - e2y / l2);
 
-        // viscous damping
-        poly.vax[i] += -CFG.cv * poly.vvx[i];
-        poly.vay[i] += -CFG.cv * poly.vvy[i];
+        // viscous damping (étape 3b — réduit aux verts en contact via CV_CONTACT_MULT
+        // pour préserver le momentum tangentiel → fronde lisible au détachement)
+        const cvMult = (poly.vInContact && poly.vInContact[i]) ? CV_CONTACT_MULT : 1.0;
+        poly.vax[i] += -CFG.cv * cvMult * dampFalloff * poly.vvx[i];
+        poly.vay[i] += -CFG.cv * cvMult * dampFalloff * poly.vvy[i];
       }
     }
   }
@@ -413,10 +538,12 @@ class Ensemble {
     if (drAbs < CFG.h) {
       daDr += CFG.kr * (CFG.h / drAbs - 1); // repulsion
     } else if (p0 !== p1) {
+      // Étape 1 — kh effectif = moyenne des khFactor des 2 créatures (heterogeneity)
+      const khEff = CFG.kh * ((poly0.khFactor || 1) + (poly1.khFactor || 1)) / 2;
       if (drAbs < CFG.h + CFG.sh) {
-        daDr += CFG.kh * (CFG.h / drAbs - 1); // adhesion hardening
+        daDr += khEff * (CFG.h / drAbs - 1); // adhesion hardening
       } else {
-        daDr += CFG.kh * CFG.sh / CFG.ss * (1 - this.drmax / drAbs); // adhesion softening
+        daDr += khEff * CFG.sh / CFG.ss * (1 - this.drmax / drAbs); // adhesion softening
       }
     }
 
@@ -430,6 +557,16 @@ class Ensemble {
     poly1.vay[i1] += (xit - 1) * ay;
     poly1.vax[v2Idx] += -xit * ax;
     poly1.vay[v2Idx] += -xit * ay;
+
+    // Étape 3a — flag inContact pour les verts impliqués dans une paire non-self.
+    // Lu en début de frame suivante par updateWander pour le contact-as-stim.
+    if (p0 !== p1) {
+      if (poly0.vInContact && i0 < poly0.vInContact.length) poly0.vInContact[i0] = true;
+      if (poly1.vInContact) {
+        if (i1 < poly1.vInContact.length) poly1.vInContact[i1] = true;
+        if (v2Idx < poly1.vInContact.length) poly1.vInContact[v2Idx] = true;
+      }
+    }
   }
 
   computeInteractions() {
@@ -473,6 +610,189 @@ class Ensemble {
     this.t += CFG.dt;
   }
 
+  // ─── Wander update (per draw frame, BEFORE the substeps loop) ───
+  //
+  // Étape 3a — pour chaque polygone :
+  //   1. lit vInContact (état de la frame précédente, accumulé sur 300 substeps)
+  //   2. compute creature velocity (avg vertex velocities)
+  //   3. random walk wanderTheta (±WANDER_THETA_STEP)
+  //   4. update stimLevel (base + bump si vert.inContact)
+  //   5. update wanderGain via EMA asymétrique (rise rapide / decay lent)
+  //   6. compute wanderForce (Reynolds : circleCenter par vel + displacement par theta)
+  //   7. update sFace slide vers velocity heading (delay couplé à wanderGain)
+  //   8. propage sFace dans les eye.s (eyes-lead-body comme sur main)
+  //   9. reset vInContact pour accumuler à nouveau pendant les 300 substeps suivants
+  //
+  // La force calculée ici est appliquée 300 fois (une par substep) dans step().
+  updateWander() {
+    for (const poly of this.polygons) {
+      // (1) Init/resize vInContact si nécessaire (remodel peut changer poly.n)
+      if (!poly.vInContact || poly.vInContact.length !== poly.n) {
+        poly.vInContact = new Array(poly.n).fill(false);
+      }
+      let anyContact = false;
+      for (let i = 0; i < poly.n; i++) {
+        if (poly.vInContact[i]) { anyContact = true; break; }
+      }
+
+      // (2) Creature velocity = moyenne des vertex velocities
+      let velX = 0, velY = 0;
+      for (let i = 0; i < poly.n; i++) {
+        velX += poly.vvx[i];
+        velY += poly.vvy[i];
+      }
+      velX /= poly.n;
+      velY /= poly.n;
+      const velMag = Math.sqrt(velX * velX + velY * velY);
+
+      // (3) wanderTheta random walk (Reynolds path)
+      if (poly.wanderTheta === undefined) poly.wanderTheta = Math.random() * Math.PI * 2;
+      poly.wanderTheta += (Math.random() * 2 - 1) * WANDER_THETA_STEP * (poly.DrFactor || 1);
+
+      // (3b) directorAngle drift (ABP path) — INDÉPENDANT de la velocity (pas de feedback)
+      if (poly.directorAngle === undefined) poly.directorAngle = Math.random() * Math.PI * 2;
+      poly.directorAngle += (Math.random() * 2 - 1) * DIRECTOR_DIFFUSION * (poly.DrFactor || 1);
+
+      // (4) Stim level
+      const stimLevel = STIM_BASE + (anyContact ? STIM_CONTACT_BUMP : 0);
+
+      // (5) wanderGain EMA asymétrique
+      if (poly.wanderGain === undefined) poly.wanderGain = 0.3;
+      const target = Math.max(WANDER_GAIN_FLOOR, stimLevel);
+      const rate = (target > poly.wanderGain) ? WANDER_GAIN_RISE : WANDER_GAIN_DECAY;
+      poly.wanderGain += (target - poly.wanderGain) * rate;
+
+      // (6) Wander direction — branche selon USE_ABP_WANDER
+      let wvX, wvY;
+      if (USE_ABP_WANDER) {
+        // ABP : direction = director, indépendant de velocity.
+        // Pas de feedback velocity → wander, donc pas d'alignement implicite
+        // à la Vicsek au contact (qui produit le block drift sur Reynolds).
+        wvX = Math.cos(poly.directorAngle);
+        wvY = Math.sin(poly.directorAngle);
+      } else {
+        // Reynolds : circle center biaisé par velocity + displacement par theta.
+        // 0.b — BYPASS du couplage velocity→direction quand en contact (anyContact).
+        //   En contact, A.vel ≈ B.vel (dimère uni). Si on tire la direction du wander
+        //   de la velocity, les deux créatures convergent vers la même direction →
+        //   synchronisation Vicsek → block drift renforcé.
+        //   Force le path theta-pur en contact pour préserver l'asymétrie des wanderTheta
+        //   indépendants. "En libre suit le mouvement, en contact suit l'humeur interne."
+        let circleCenterX, circleCenterY;
+        if (anyContact || velMag <= WANDER_VEL_THRESHOLD) {
+          circleCenterX = Math.cos(poly.wanderTheta) * WANDER_DISTANCE;
+          circleCenterY = Math.sin(poly.wanderTheta) * WANDER_DISTANCE;
+        } else {
+          circleCenterX = (velX / velMag) * WANDER_DISTANCE;
+          circleCenterY = (velY / velMag) * WANDER_DISTANCE;
+        }
+        const dispX = Math.cos(poly.wanderTheta) * WANDER_RADIUS;
+        const dispY = Math.sin(poly.wanderTheta) * WANDER_RADIUS;
+        wvX = circleCenterX + dispX;
+        wvY = circleCenterY + dispY;
+      }
+      const wMag = Math.sqrt(wvX * wvX + wvY * wvY);
+
+      // (6b) Étape 3b — contact-as-rail.
+      //   - calcule la normale sortante moyenne aux verts en contact
+      //   - projette la direction d'intent sur la tangente si intent · n > 0
+      //     (pousse VERS l'autre → ne peut que glisser tangentiellement)
+      //   - laisse passer si intent · n < 0 (s'éloigne → peut décrocher librement)
+      //   - applique asymétrie : ×INTENT_BOOST_CONTACT en contact, ×INTENT_FORCE_FREE en libre
+      let nox = 0, noy = 0, contactCount = 0;
+      const cen = poly.centroid();
+      for (let i = 0; i < poly.n; i++) {
+        if (poly.vInContact[i]) {
+          nox += poly.vx[i] - cen.x;
+          noy += poly.vy[i] - cen.y;
+          contactCount++;
+        }
+      }
+      let nMag = 0;
+      if (contactCount > 0) {
+        nMag = Math.sqrt(nox * nox + noy * noy);
+        if (nMag > 0.001) { nox /= nMag; noy /= nMag; }
+      }
+
+      if (wMag > 0.001) {
+        let wdX = wvX / wMag;
+        let wdY = wvY / wMag;
+        let mult = INTENT_FORCE_FREE;
+        if (contactCount > 0 && nMag > 0.001) {
+          mult = INTENT_BOOST_CONTACT;
+          // Projection STRICTE : tout composant normal (inward OU outward) zéro.
+          // Le contact est un rail à 1 DoF. Détachement vient de la fronde
+          // (momentum tangentiel qui finit par dépasser la rétention adhesive
+          // quand la courbure du contour fait diverger la trajectoire idéale),
+          // pas d'un "intent de pousser perpendiculaire".
+          const dotN = wdX * nox + wdY * noy;
+          wdX -= dotN * nox;
+          wdY -= dotN * noy;
+        }
+        const v0f = poly.v0Factor || 1; // Étape 1 — heterogeneity
+        poly.wanderForceX = wdX * WANDER_FORCE * v0f * poly.wanderGain * mult;
+        poly.wanderForceY = wdY * WANDER_FORCE * v0f * poly.wanderGain * mult;
+      } else {
+        poly.wanderForceX = 0;
+        poly.wanderForceY = 0;
+      }
+
+      // Compute attention level (0 = calme, 1 = alerte) — partagé par 7a (attraction)
+      // et 7b (drift). En Step 3a, c'est ce qui découple les eyes de la velocity quand
+      // la créature est calme : alerte = attraction domine ; calme = drift erre.
+      const tAttn = (poly.wanderGain - WANDER_GAIN_FLOOR) / (1 - WANDER_GAIN_FLOOR);
+      const tClamp = Math.max(0, Math.min(1, tAttn));
+
+      // (7a) sFace attraction vers velocity heading — seulement quand velocity meaningful.
+      // Delay CONSTANT (par opposition à main: attraction au default salience est constante).
+      // Le découplage régime calme/alerte se fait via (7b) drift weight, pas via attraction speed.
+      if (velMag > WANDER_VEL_THRESHOLD) {
+        const targetHeading = Math.atan2(velY, velX);
+        const targetS = ((targetHeading / (Math.PI * 2)) + 1) % 1;
+        let dS = targetS - poly.sFace;
+        if (dS > 0.5) dS -= 1;
+        if (dS < -0.5) dS += 1;
+        poly.sFace = (poly.sFace + dS / SLIDE_DELAY + 1) % 1;
+      }
+
+      // (7b) Drift Perlin sur sFace — pondéré par (1 - tClamp).
+      // Au calme (tClamp=0) : drift max → eyes balaient le contour ("la créature scrute").
+      // À l'alerte (tClamp=1) : drift nul → attraction velocity domine seule ("focus").
+      // C'est ce qui découple les eyes de la velocity en l'absence de multi-source attraction.
+      const driftWeight = 1 - tClamp;
+      const noiseT = (typeof frameCount !== 'undefined' ? frameCount : 0) * 0.012 + poly.driftSeed;
+      const driftSignal = (noise(noiseT) - 0.5) * 2; // [-1, 1]
+      poly.sFace = (poly.sFace + driftSignal * SFACE_DRIFT_RATE_CALM * driftWeight + 1) % 1;
+
+      // (8) Propage sFace dans les eyes (eye.s = sFace + sOffset)
+      if (poly.eyes) {
+        for (const eye of poly.eyes) {
+          if (eye.sOffset !== undefined) {
+            eye.s = (poly.sFace + eye.sOffset + 1) % 1;
+          }
+        }
+      }
+
+      // (8b) Étape 3b — modulation l0 pour les edges adjacents aux verts en contact.
+      // Pour chaque edge i (de vert i à vert i+1) : si i OU i+1 est en contact, target
+      // l0 = base × L0_CONTACT_MULT. Sinon target = base. Lerp progressif (anti-snap).
+      // Effet : membrane locale se relâche au contact, plus de verts entrent dans la
+      // zone d'adhésion, jointure s'étend "activement" via la déformation membranaire.
+      if (!poly.l0_base || poly.l0_base.length !== poly.n) {
+        poly.l0_base = [...poly.l0]; // re-snapshot si remodel a changé n
+      }
+      for (let i = 0; i < poly.n; i++) {
+        const j = (i + 1) % poly.n;
+        const edgeInContact = poly.vInContact[i] || poly.vInContact[j];
+        const targetL0 = poly.l0_base[i] * (edgeInContact ? L0_CONTACT_MULT : 1.0);
+        poly.l0[i] += (targetL0 - poly.l0[i]) * L0_LERP_RATE;
+      }
+
+      // (9) Reset vInContact pour accumuler pendant les substeps suivants
+      poly.vInContact.fill(false);
+    }
+  }
+
   // ─── Full step ───
 
   step() {
@@ -486,15 +806,79 @@ class Ensemble {
     this.computeInternalForces();
     this.computeInteractions();
 
-    // arrow key intent on selected polygon
-    if (selectedIdx >= 0 && selectedIdx < this.polygons.length) {
-      const poly = this.polygons[selectedIdx];
-      let fx = 0, fy = 0;
-      if (keyIsDown(LEFT_ARROW))  fx -= INTENT_FORCE;
-      if (keyIsDown(RIGHT_ARROW)) fx += INTENT_FORCE;
-      if (keyIsDown(UP_ARROW))    fy -= INTENT_FORCE;
-      if (keyIsDown(DOWN_ARROW))  fy += INTENT_FORCE;
-      if (fx !== 0 || fy !== 0) {
+    // Étape 3a — wander force uniform per-vertex (calculée une fois par draw frame
+    // dans updateWander, appliquée 300 fois par substep).
+    for (const poly of this.polygons) {
+      const fx = poly.wanderForceX;
+      const fy = poly.wanderForceY;
+      if (fx === undefined || (fx === 0 && fy === 0)) continue;
+      for (let i = 0; i < poly.n; i++) {
+        poly.vax[i] += fx;
+        poly.vay[i] += fy;
+      }
+    }
+
+    // Intent per-créature — DÉCOUPLÉ de l'UI (était : lecture clavier + selectedIdx ici).
+    // poly.intentX/intentY = force d'intent BRUTE (avant mult), posée une fois par frame
+    // par la couche d'input : clavier → draw() (navigateur), ou scénario → bench headless.
+    // Appliquée 300×/substep ici, avec asymétrie économique + projection rail au contact.
+    // "L'intent appartient à la créature, pas à l'UI" (WORLD : fx_intent per-vertex).
+    for (const poly of this.polygons) {
+      let fx = poly.intentX || 0, fy = poly.intentY || 0;
+      if (fx === 0 && fy === 0) continue;
+
+      // Compute contact state (utilisé pour mult ET projection)
+      let nox = 0, noy = 0, contactCount = 0;
+      const c = poly.centroid();
+      for (let i = 0; i < poly.n; i++) {
+        if (poly.vInContact[i]) {
+          nox += poly.vx[i] - c.x;
+          noy += poly.vy[i] - c.y;
+          contactCount++;
+        }
+      }
+
+      // Asymétrie économique : ×INTENT_BOOST_CONTACT en contact (rail privilégié),
+      // ×INTENT_FORCE_FREE en libre.
+      const mult = contactCount > 0 ? INTENT_BOOST_CONTACT : INTENT_FORCE_FREE;
+      fx *= mult;
+      fy *= mult;
+
+      // B2 — force-vitesse : la traction FAIBLIT quand la vitesse du centroïde monte
+      //   (frein négatif → plafonne la vitesse de glisse au lieu d'emballer). OFF si 0.
+      if (CFG.intentVRef > 0) {
+        let vx = 0, vy = 0;
+        for (let i = 0; i < poly.n; i++) { vx += poly.vvx[i]; vy += poly.vvy[i]; }
+        const v = Math.sqrt(vx * vx + vy * vy) / poly.n;
+        const falloff = 1 / (1 + v / CFG.intentVRef);
+        fx *= falloff;
+        fy *= falloff;
+      }
+
+      // En contact : projection STRICTEMENT TANGENTIELLE (composante normale → 0).
+      if (contactCount > 0) {
+        const nMag = Math.sqrt(nox * nox + noy * noy);
+        if (nMag > 0.001) {
+          nox /= nMag;
+          noy /= nMag;
+          const dotN = fx * nox + fy * noy;
+          fx -= dotN * nox;
+          fy -= dotN * noy;
+        }
+      }
+
+      // Application — mécanisme 1 (uniforme) ou 2 (localisé aux verts de contact).
+      // Mécanisme 2 : force totale préservée (×n/contactCount) → même accél centroïde,
+      // mais distribution localisée → couple + déformation locale = "se hale par la surface".
+      if (CFG.intentLocalized && contactCount > 0) {
+        const w = poly.n / contactCount;
+        for (let i = 0; i < poly.n; i++) {
+          if (poly.vInContact[i]) {
+            poly.vax[i] += fx * w;
+            poly.vay[i] += fy * w;
+          }
+        }
+      } else {
         for (let i = 0; i < poly.n; i++) {
           poly.vax[i] += fx;
           poly.vay[i] += fy;
@@ -513,6 +897,48 @@ class Ensemble {
       for (let i = 0; i < poly.n; i++) {
         poly.vax[i] += DRAG_STIFFNESS * dx - DRAG_DAMPING * poly.vvx[i];
         poly.vay[i] += DRAG_STIFFNESS * dy - DRAG_DAMPING * poly.vvy[i];
+      }
+    }
+
+    // pin: même ressort que le drag mais cible FIXE (poly.pinX/Y), pas le curseur.
+    // Toggle au clic droit → tient l'ancrage sans maintien. Contraint le centroïde ;
+    // B peut se déformer/pivoter localement sous A (étalement désiré), centroïde tenu.
+    for (const poly of this.polygons) {
+      if (!poly.pinned) continue;
+      const c = poly.centroid();
+      const dx = poly.pinX - c.x;
+      const dy = poly.pinY - c.y;
+      for (let i = 0; i < poly.n; i++) {
+        poly.vax[i] += DRAG_STIFFNESS * dx - DRAG_DAMPING * poly.vvx[i];
+        poly.vay[i] += DRAG_STIFFNESS * dy - DRAG_DAMPING * poly.vvy[i];
+      }
+    }
+
+    // Étape 3b — rotational damping. Sur main l'orientation était fixe (réseau bilateral+
+    // cross-bridges l'enforçait implicitement). PolyHoop n'a pas ça : sous force asymétrique
+    // (contact d'un côté + intent), le polygone pivote autour de l'ancrage au lieu de glisser.
+    // On extrait ω = vitesse angulaire moyenne autour du centroïde, et on applique une force
+    // counter-rotation per-vert. Translation pure → ω = 0 → pas de damping. Rotation pure
+    // → ω = vraie vitesse angulaire → damping efficient.
+    for (const poly of this.polygons) {
+      const n = poly.n;
+      let cx = 0, cy = 0;
+      for (let i = 0; i < n; i++) { cx += poly.vx[i]; cy += poly.vy[i]; }
+      cx /= n; cy /= n;
+      let crossSum = 0, r2Sum = 0;
+      for (let i = 0; i < n; i++) {
+        const rx = poly.vx[i] - cx;
+        const ry = poly.vy[i] - cy;
+        crossSum += rx * poly.vvy[i] - ry * poly.vvx[i];
+        r2Sum += rx * rx + ry * ry;
+      }
+      if (r2Sum < 1e-9) continue;
+      const omega = crossSum / r2Sum;
+      for (let i = 0; i < n; i++) {
+        const rx = poly.vx[i] - cx;
+        const ry = poly.vy[i] - cy;
+        poly.vax[i] += ROT_DAMP * omega * ry;
+        poly.vay[i] += -ROT_DAMP * omega * rx;
       }
     }
 
@@ -811,6 +1237,21 @@ window.draw = function () {
   }
 
   if (!paused) {
+    // Couche d'input — clavier → intent de la créature sélectionnée, AVANT la physique.
+    // L'intent est une propriété de la créature (poly.intentX/intentY) ; step() le
+    // consomme. Le bench headless écrit le MÊME champ → chemin de code identique.
+    for (const poly of ensemble.polygons) { poly.intentX = 0; poly.intentY = 0; }
+    if (selectedIdx >= 0 && selectedIdx < ensemble.polygons.length) {
+      const poly = ensemble.polygons[selectedIdx];
+      if (keyIsDown(LEFT_ARROW))  poly.intentX -= INTENT_FORCE;
+      if (keyIsDown(RIGHT_ARROW)) poly.intentX += INTENT_FORCE;
+      if (keyIsDown(UP_ARROW))    poly.intentY -= INTENT_FORCE;
+      if (keyIsDown(DOWN_ARROW))  poly.intentY += INTENT_FORCE;
+    }
+
+    // Étape 3a — update wander state une fois par draw frame
+    // (theta, gain, force vector, sFace slide, eye s propagation)
+    ensemble.updateWander();
     for (let s = 0; s < CFG.substeps; s++) {
       ensemble.step();
     }
@@ -940,6 +1381,16 @@ window.draw = function () {
         colorMode(HSB, 360, 100, 100, 255);
       }
     }
+
+    // Marqueur PIN — anneau cyan au centroïde si épinglé (clic droit).
+    if (poly.pinned) {
+      const cp = poly.centroid();
+      colorMode(RGB);
+      noFill();
+      stroke(120, 230, 255, 235);
+      strokeWeight(2 / SCALE);
+      circle(cp.x, cp.y, 22 / SCALE);
+    }
   }
 
   pop();
@@ -970,8 +1421,8 @@ window.draw = function () {
     `FPS: ${frameRate().toFixed(0)} | Polygons: ${ensemble.polygons.length} | Verts: ${totalVerts} | Substeps: ${CFG.substeps}`,
     `t = ${ensemble.t.toFixed(4)}`,
     ``,
-    `[Click+drag]  drag a polygon`,
-    `[Click]       select polygon (current: #${selectedIdx + 1})`,
+    `[L-click+drag]  select + drag (sel: #${selectedIdx + 1})`,
+    `[R-click]       toggle PIN (ancre fixe, sans maintien)`,
     `[Arrows]      apply force to selected (F=${INTENT_FORCE})`,
     `[Space]       pause ${paused ? '(PAUSED)' : ''}`,
     `[R]           reset`,
@@ -990,10 +1441,31 @@ window.draw = function () {
 // ─── Interaction ───
 
 window.mousePressed = function () {
-  if (mouseButton === RIGHT) return;
   const sx = (mouseX - width / 2) / SCALE;
   const sy = (mouseY - height / 2) / SCALE;
 
+  // Clic DROIT = toggle PIN : épingle/désépingle un polygone à sa position courante,
+  // SANS changer selectedIdx et SANS maintien (ergonomie trackpad). Banc Brique 0 :
+  // épingler B (ancrage parfait connu) tout en pilotant A (selectedIdx) aux flèches.
+  if (mouseButton === RIGHT) {
+    for (let p = ensemble.polygons.length - 1; p >= 0; p--) {
+      if (ensemble.polygons[p].contains(sx, sy)) {
+        const poly = ensemble.polygons[p];
+        if (poly.pinned) {
+          poly.pinned = false;
+        } else {
+          const c = poly.centroid();
+          poly.pinned = true;
+          poly.pinX = c.x;
+          poly.pinY = c.y;
+        }
+        return;
+      }
+    }
+    return;
+  }
+
+  // Clic GAUCHE = sélection + drag (comportement standard).
   for (let p = ensemble.polygons.length - 1; p >= 0; p--) {
     if (ensemble.polygons[p].contains(sx, sy)) {
       selectedIdx = p;
@@ -1051,3 +1523,9 @@ window.mouseWheel = function (e) {
 };
 
 window.windowResized = function () { resizeCanvas(windowWidth, windowHeight); };
+
+// ─── Export headless (Node) — zéro effet dans le navigateur (module undefined). ───
+// Permet à un banc de test Node de charger la physique sans le rendu p5.
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { CFG, Polygon, Ensemble };
+}

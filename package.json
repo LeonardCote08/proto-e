@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "type": "commonjs",
+  "description": "proto-e — scope CommonJS pour Node (bench headless). Le navigateur charge main.js en script classique et ignore ce fichier."
+}
