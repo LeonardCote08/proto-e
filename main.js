@@ -46,10 +46,14 @@ const CFG = {
                           //   FAIBLIT quand v monte (frein négatif → plafonne la vitesse de glisse).
   dampVRef:        0,     // B2 amorti conditionnel : si >0, cv ×= 1/(1+v/dampVRef). L'amorti
                           //   CHUTE quand v monte (gagné par la vitesse → glisse préservée).
+  lockRotation: false,    // LOCK DUR de rotation : projection de vitesse qui annule ω chaque
+                          //   substep (v -= ω×r). Tue le tumble passif (couple de contact) ;
+                          //   garde translation + déformation. L'orientation suit l'âme via le
+                          //   regard (sFace), pas le couple. Distinct de ROT_DAMP (mou, asymptotique).
 };
 
 let SCALE = 200;           // simulation units → pixels (adjustable via scroll)
-const INTENT_FORCE = 100;  // force magnitude for arrow keys
+const INTENT_FORCE = 50;  // force magnitude for arrow keys
 const DRAG_STIFFNESS = 1e4; // spring stiffness for drag (toward cursor)
 const DRAG_DAMPING = 400;   // damping for drag spring (high = soft, no fling)
 const HUES = [190, 30, 130, 320, 60, 260];
@@ -599,9 +603,36 @@ class Ensemble {
 
   integrate() {
     for (const poly of this.polygons) {
-      for (let i = 0; i < poly.n; i++) {
+      const n = poly.n;
+      // 1. mise à jour des vitesses depuis les accélérations accumulées
+      for (let i = 0; i < n; i++) {
         poly.vvx[i] += CFG.dt * poly.vax[i];
         poly.vvy[i] += CFG.dt * poly.vay[i];
+      }
+      // 2. LOCK DUR de rotation : retire EXACTEMENT la composante de rotation rigide du
+      //    champ de vitesse (ω→0) AVANT la mise à jour des positions. Garde translation
+      //    (Σ correction = 0) et déformation ; tue le tumble passif. cf. CFG.lockRotation.
+      if (CFG.lockRotation) {
+        let cx = 0, cy = 0;
+        for (let i = 0; i < n; i++) { cx += poly.vx[i]; cy += poly.vy[i]; }
+        cx /= n; cy /= n;
+        let cross = 0, r2 = 0;
+        for (let i = 0; i < n; i++) {
+          const rx = poly.vx[i] - cx, ry = poly.vy[i] - cy;
+          cross += rx * poly.vvy[i] - ry * poly.vvx[i];
+          r2 += rx * rx + ry * ry;
+        }
+        if (r2 > 1e-9) {
+          const omega = cross / r2;
+          for (let i = 0; i < n; i++) {
+            const rx = poly.vx[i] - cx, ry = poly.vy[i] - cy;
+            poly.vvx[i] += omega * ry;   // v -= ω×r , avec ω×r = (-ω·ry, ω·rx)
+            poly.vvy[i] -= omega * rx;
+          }
+        }
+      }
+      // 3. mise à jour des positions
+      for (let i = 0; i < n; i++) {
         poly.vx[i] += CFG.dt * poly.vvx[i];
         poly.vy[i] += CFG.dt * poly.vvy[i];
       }

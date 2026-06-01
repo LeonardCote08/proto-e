@@ -23,7 +23,8 @@ const { CFG, Ensemble } = require('./main.js');
 if (process.env.LOCAL === '1') CFG.intentLocalized = true;
 if (process.env.VREF)     CFG.intentVRef = Number(process.env.VREF);
 if (process.env.DAMPVREF) CFG.dampVRef   = Number(process.env.DAMPVREF);
-const cfgLabel = `mech=${CFG.intentLocalized ? 2 : 1} intentVRef=${CFG.intentVRef} dampVRef=${CFG.dampVRef}`;
+if (process.env.LOCK === '1') CFG.lockRotation = true;
+const cfgLabel = `mech=${CFG.intentLocalized ? 2 : 1} intentVRef=${CFG.intentVRef} dampVRef=${CFG.dampVRef} lock=${CFG.lockRotation ? 'ON' : 'off'}`;
 
 const SCENARIO   = process.env.SCENARIO || 'singleB';
 const Ftan       = Number(process.argv[2]) || 30;
