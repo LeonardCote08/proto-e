@@ -50,9 +50,44 @@ const CFG = {
                           //   substep (v -= ω×r). Tue le tumble passif (couple de contact) ;
                           //   garde translation + déformation. L'orientation suit l'âme via le
                           //   regard (sFace), pas le couple. Distinct de ROT_DAMP (mou, asymptotique).
+
+  // ─── Test keystone : milieu RFT (drag anisotrope sans fluide) + actionneur de stroke ───
+  // Question : un stroke non-réciproque (déformation interne, Σforce=0) transporte-t-il le
+  // COM ? Sous amorti ISOTROPE (dragAniso=1) → non (le mur : seule source = -cv·v_COM).
+  // Sous amorti ANISOTROPE (dragAniso>1, c_⊥>c_∥ par edge = Resistive Force Theory) → le
+  // milieu rectifie la déformation en poussée nette → NAGE. Tout défaut OFF (navigateur/bench
+  // inchangés). Piloté par le probe headless.
+  dragAniso:    1,     // ratio c_⊥/c_∥ de l'amorti. 1 = isotrope (= actuel). >1 = RFT.
+  strokeAmp:    0,     // amplitude de l'onde de l0 (actionneur interne). 0 = off.
+  strokeM:      1,     // nombre de longueurs d'onde de l'onde autour du périmètre.
+  strokeOmega:  0,     // avance de phase de l'onde par frame-draw (rad). 0 = onde figée.
+  strokeReciprocal: false, // true = onde stationnaire (réciproque → ne doit PAS nager même aniso).
+  strokeLambda: 0,         // >0 : longueur d'onde ABSOLUE (wu) au lieu de strokeM·étendue —
+                           //   pour comparer des géométries à actionneur constant (geometry gate).
+  freezeRemodel: false,    // true = skip remodel() : gèle la topologie (anti-leak momentum pour le test).
+
+  // ─── Stage 2 — actionneurs de nage en DÉPLACEMENT (ressort raide vers une forme-cible) ───
+  // Recherche : l'amoeboïde Farutin/Wu = déformation NORMALE non-réciproque mode-2+3 en QUADRATURE,
+  // displacement-driven (cinématique prescrite → anisotropie monotone, pas l'artefact force/c_⊥).
+  // Cible recentrée sur le COM courant + Σforce retirée → modes ≥2 ne déplacent pas le centroïde
+  // → sous iso, translation EXACTEMENT 0 (mur). Régime propre : strokeOmega ~3e-4 rad/substep
+  // (f·τ<0.1). Mutuellement exclusifs entre eux ET avec le transverse legacy (strokeAmp>0).
+  strokeMode23:  false,    // amoeboïde mode-2+3 quadrature (radial) — texture "heave"
+  strokeTravelN: 0,        // >0 : onde voyageuse radiale mode-n unique (démo : TOURNE, ne translate pas)
+  strokeFlag:    false,    // onde flagellaire transverse (lab-y le long de l'axe long) — "lisse" translatant
+  strokeA2:      0.12,     // amplitude radiale mode-2 (×R0) / amplitude générique (travel, flagellar)
+  strokeA3:      0.12,     // amplitude radiale mode-3 (×R0) — quadrature avec mode-2
+  strokeK:       3000,     // raideur du ressort displacement-driven vers la cible
+  strokeKd:      0,        // amorti du ressort (sur vitesse RELATIVE au COM → conserve le momentum)
+  strokeKind: 'amoeboid',  // mode23 : 'amoeboid' = patrons FIXES cos2θ,cos3θ × amplitudes cos(ψ),sin(ψ)
+                           //   (Farutin/Wu, heave) ; 'traveling' = cos(2θ−ψ)+cos(3θ−ψ) (lisse) ;
+                           //   'standing' = (cos2θ+cos3θ)·cos(ψ) (réciproque → contrôle négatif, nage 0)
+  strokeAreaConserve: false, // retirer l'offset d'aire ½(a2²+a3²) (anti-combat ka)
+  strokeLogThrust: false,  // logger a_COM (accél du COM) par substep dans poly._thrustLog (texture)
 };
 
 let SCALE = 200;           // simulation units → pixels (adjustable via scroll)
+let panX = 0, panY = 0;    // offset de pan (pixels écran) — permet le zoom ancré sur le curseur
 const INTENT_FORCE = 50;  // force magnitude for arrow keys
 const DRAG_STIFFNESS = 1e4; // spring stiffness for drag (toward cursor)
 const DRAG_DAMPING = 400;   // damping for drag spring (high = soft, no fling)
@@ -143,6 +178,14 @@ let drag = null; // { polyIdx, targetX, targetY, offsetX, offsetY } | null
 let showGrid = false; // [G] toggle spatial hash visualization
 let showPairs = false; // [I] toggle interaction pair visualization
 let viewMode = 'debug'; // 'debug' | 'creature' — toggle via [B]
+
+// ─── Mode observation (visualisation des findings Stage 2 : nage RFT) ───
+// Scènes-présets (touches 1-5), réglages live des nageurs, traînées, HUD avec U mesuré.
+let obsScene = 'contact';     // scène courante (boot = contact, l'historique)
+let obsTrails = true;         // traînées ON/OFF (touche T)
+let showHelp = false;         // overlay des raccourcis (touche ?)
+const obs = { a: 0.20, f: 1.0, aniso: 4, mode: 'amoeboid' }; // réglages live communs aux nageurs
+const OBS_MODES = ['amoeboid', 'traveling', 'standing', 'flagellar']; // cycle via M
 
 // ─── Vector helpers (inline, no class overhead) ───
 
@@ -489,8 +532,32 @@ class Ensemble {
         // viscous damping (étape 3b — réduit aux verts en contact via CV_CONTACT_MULT
         // pour préserver le momentum tangentiel → fronde lisible au détachement)
         const cvMult = (poly.vInContact && poly.vInContact[i]) ? CV_CONTACT_MULT : 1.0;
-        poly.vax[i] += -CFG.cv * cvMult * dampFalloff * poly.vvx[i];
-        poly.vay[i] += -CFG.cv * cvMult * dampFalloff * poly.vvy[i];
+        const cvBase = CFG.cv * cvMult * dampFalloff;
+        // anisotropie : par-créature (poly.swim.aniso, navigateur) ou globale (CFG.dragAniso, bench)
+        const aniso = (poly.swim && poly.swim.aniso !== undefined) ? poly.swim.aniso : CFG.dragAniso;
+        if (aniso === 1) {
+          // isotrope (comportement actuel)
+          poly.vax[i] += -cvBase * poly.vvx[i];
+          poly.vay[i] += -cvBase * poly.vvy[i];
+        } else {
+          // anisotrope (RFT) : décompose v en tangent local (corde prev→next, k→j) / normal.
+          // amortit c_∥=cvBase le long du contour, c_⊥=cvBase·dragAniso perpendiculaire.
+          // Σ drag ≠ f(v_COM) → le milieu rectifie la déformation non-réciproque en poussée.
+          let tx = poly.vx[j] - poly.vx[k], ty = poly.vy[j] - poly.vy[k];
+          const tl = Math.sqrt(tx * tx + ty * ty);
+          if (tl > 1e-9) {
+            tx /= tl; ty /= tl;
+            const vpar = poly.vvx[i] * tx + poly.vvy[i] * ty;
+            const vpx = vpar * tx, vpy = vpar * ty;                 // composante tangentielle
+            const vqx = poly.vvx[i] - vpx, vqy = poly.vvy[i] - vpy; // composante normale
+            const cPer = cvBase * aniso;
+            poly.vax[i] += -(cvBase * vpx + cPer * vqx);
+            poly.vay[i] += -(cvBase * vpy + cPer * vqy);
+          } else {
+            poly.vax[i] += -cvBase * poly.vvx[i];
+            poly.vay[i] += -cvBase * poly.vvy[i];
+          }
+        }
       }
     }
   }
@@ -819,6 +886,9 @@ class Ensemble {
         poly.l0[i] += (targetL0 - poly.l0[i]) * L0_LERP_RATE;
       }
 
+      // (8c) Test keystone — l'onde de stroke transverse est calculée PAR SUBSTEP dans step()
+      // (phase continue → vraie vitesse de déformation → poussée RFT non-négligeable). Voir step().
+
       // (9) Reset vInContact pour accumuler pendant les substeps suivants
       poly.vInContact.fill(false);
     }
@@ -833,7 +903,7 @@ class Ensemble {
       poly.vay.fill(0);
     }
 
-    this.remodel();
+    if (!CFG.freezeRemodel) this.remodel();
     this.computeInternalForces();
     this.computeInteractions();
 
@@ -846,6 +916,130 @@ class Ensemble {
       for (let i = 0; i < poly.n; i++) {
         poly.vax[i] += fx;
         poly.vay[i] += fy;
+      }
+    }
+
+    // Test keystone — onde transverse flagellaire, calculée PAR SUBSTEP (phase continue).
+    // Force latérale (lab-y) en onde voyageuse le long de l'axe long (lab-x). Σforce retirée
+    // → interne (iso → translation nulle, contrôle propre). Sous aniso, la RFT rectifie en nage.
+    // strokeOmega est ici rad/SUBSTEP. Le corps chasse en continu l'onde → vitesse de déform finie.
+    if (CFG.strokeAmp > 0) {
+      for (const poly of this.polygons) {
+        const n = poly.n;
+        if (poly.strokePhase === undefined) poly.strokePhase = 0;
+        poly.strokePhase += CFG.strokeOmega;
+        let xmin = Infinity, xmax = -Infinity;
+        for (let i = 0; i < n; i++) { if (poly.vx[i] < xmin) xmin = poly.vx[i]; if (poly.vx[i] > xmax) xmax = poly.vx[i]; }
+        const span = (xmax - xmin) || 1;
+        // longueur d'onde absolue (strokeLambda>0, géométries à actionneur constant) ou
+        // normalisée par l'étendue (strokeM longueurs d'onde sur le corps).
+        const useAbs = CFG.strokeLambda > 0;
+        if (!poly._sfy || poly._sfy.length !== n) poly._sfy = new Array(n);
+        let mfy = 0;
+        for (let i = 0; i < n; i++) {
+          const ph = useAbs
+            ? 2 * Math.PI * (poly.vx[i] - xmin) / CFG.strokeLambda
+            : 2 * Math.PI * CFG.strokeM * (poly.vx[i] - xmin) / span;
+          const g = CFG.strokeReciprocal
+            ? Math.sin(ph) * Math.cos(poly.strokePhase)   // stationnaire (réciproque)
+            : Math.sin(ph - poly.strokePhase);            // voyageuse (non-réciproque)
+          poly._sfy[i] = CFG.strokeAmp * g;
+          mfy += poly._sfy[i];
+        }
+        mfy /= n;
+        for (let i = 0; i < n; i++) poly.vay[i] += poly._sfy[i] - mfy; // Σ=0 → momentum conservé
+      }
+    }
+
+    // Stage 2 — actionneurs de nage en DÉPLACEMENT (ressort raide vers une forme-cible).
+    // Config PAR CRÉATURE via poly.swim (navigateur, mode observation) OU globale via CFG (bench).
+    //   poly.swim = {mode, a2, a3, omega, k, kd, areaConserve, travelN, flagM}
+    //   mode : 'amoeboid'(heave) | 'traveling'(lisse) | 'standing'(réciproque, contrôle) |
+    //          'flagellar'(transverse) | 'travelN'(onde radiale, tourne) | 'off'
+    // Cible recentrée sur le COM ; modes ≥2 ⊥ mode-1 → Σforce≈0 (+ retrait de moyenne). PAR SUBSTEP.
+    {
+      // mode global déduit des flags CFG (chemin bench headless, comportement inchangé)
+      let cfgMode = 'off';
+      if (CFG.strokeMode23) cfgMode = CFG.strokeKind;        // amoeboid|traveling|standing
+      else if (CFG.strokeTravelN > 0) cfgMode = 'travelN';
+      else if (CFG.strokeFlag) cfgMode = 'flagellar';
+      for (const poly of this.polygons) {
+        const s = poly.swim;
+        const mode = s ? s.mode : cfgMode;
+        if (!mode || mode === 'off') continue;
+        const a2 = s ? s.a2 : CFG.strokeA2;
+        const a3 = s ? s.a3 : CFG.strokeA3;
+        const omega = s ? s.omega : CFG.strokeOmega;
+        const K = s ? s.k : CFG.strokeK;
+        const Kd = s ? (s.kd || 0) : CFG.strokeKd;
+        const areaConserve = s ? s.areaConserve : CFG.strokeAreaConserve;
+        const travelN = s ? (s.travelN || 3) : CFG.strokeTravelN;
+        const flagM = s ? (s.flagM || CFG.strokeM) : CFG.strokeM;
+        const n = poly.n;
+        // Snapshot matériel (angle, rayon de repos, offsets de repos) une fois (gelé).
+        if (!poly._mTheta || poly._mTheta.length !== n) {
+          let c0x = 0, c0y = 0;
+          for (let i = 0; i < n; i++) { c0x += poly.vx[i]; c0y += poly.vy[i]; }
+          c0x /= n; c0y /= n;
+          poly._mTheta = new Array(n); poly._mR0 = new Array(n);
+          poly._mX0 = new Array(n); poly._mY0 = new Array(n);
+          let xmn = Infinity, xmx = -Infinity;
+          for (let i = 0; i < n; i++) {
+            const dx = poly.vx[i] - c0x, dy = poly.vy[i] - c0y;
+            poly._mTheta[i] = Math.atan2(dy, dx);
+            poly._mR0[i] = Math.hypot(dx, dy);
+            poly._mX0[i] = dx; poly._mY0[i] = dy;
+            if (dx < xmn) xmn = dx; if (dx > xmx) xmx = dx;
+          }
+          poly._mXmin = xmn; poly._mXspan = (xmx - xmn) || 1;
+        }
+        if (poly.strokePhase === undefined) poly.strokePhase = 0;
+        poly.strokePhase += omega;
+        const ps = poly.strokePhase;
+        let cx = 0, cy = 0, vcx = 0, vcy = 0;
+        for (let i = 0; i < n; i++) { cx += poly.vx[i]; cy += poly.vy[i]; vcx += poly.vvx[i]; vcy += poly.vvy[i]; }
+        cx /= n; cy /= n; vcx /= n; vcy /= n;
+        if (!poly._sfx || poly._sfx.length !== n) { poly._sfx = new Array(n); poly._sfy = new Array(n); }
+        const areaOff = areaConserve ? 0.5 * (a2 * a2 + a3 * a3) : 0;
+        let mfx = 0, mfy = 0;
+        for (let i = 0; i < n; i++) {
+          let tx, ty;
+          if (mode === 'flagellar') {
+            // flagellaire : offset latéral lab-y ∝ sin(2π·M·x_repos/span − ψ), cible = repos + offset
+            const off = a2 * poly._mR0[i] * Math.sin(2 * Math.PI * flagM * (poly._mX0[i] - poly._mXmin) / poly._mXspan - ps);
+            tx = cx + poly._mX0[i];
+            ty = cy + poly._mY0[i] + off;
+          } else {
+            const th = poly._mTheta[i];
+            let eps;
+            if (mode === 'travelN') {
+              eps = a2 * Math.cos(travelN * th - ps); // onde radiale voyageuse (tourne)
+            } else {
+              const c2 = Math.cos(2 * th), c3 = Math.cos(3 * th);
+              if (mode === 'traveling') {
+                eps = a2 * Math.cos(2 * th - ps) + a3 * Math.cos(3 * th - ps) - areaOff;
+              } else if (mode === 'standing') {
+                eps = (a2 * c2 + a3 * c3) * Math.cos(ps) - areaOff; // réciproque
+              } else { // 'amoeboid' (Farutin/Wu) : patrons fixes, amplitudes en quadrature → heave
+                eps = a2 * c2 * Math.cos(ps) + a3 * c3 * Math.sin(ps) - areaOff;
+              }
+            }
+            const rho = poly._mR0[i] * (1 + eps);
+            tx = cx + rho * Math.cos(th);
+            ty = cy + rho * Math.sin(th);
+          }
+          let fx = K * (tx - poly.vx[i]);
+          let fy = K * (ty - poly.vy[i]);
+          if (Kd > 0) { // amorti sur la vitesse RELATIVE au COM (conserve le momentum)
+            fx -= Kd * (poly.vvx[i] - vcx);
+            fy -= Kd * (poly.vvy[i] - vcy);
+          }
+          poly._sfx[i] = fx; poly._sfy[i] = fy;
+          mfx += fx; mfy += fy;
+        }
+        mfx /= n; mfy /= n;
+        poly._lastMF = [mfx, mfy]; // doit être ~machine-zéro (sinon fuite — ne PAS la masquer aveuglément)
+        for (let i = 0; i < n; i++) { poly.vax[i] += poly._sfx[i] - mfx; poly.vay[i] += poly._sfy[i] - mfy; }
       }
     }
 
@@ -973,6 +1167,20 @@ class Ensemble {
       }
     }
 
+    // Stage 2 — log de poussée : accél nette du COM (mean vax) par substep, sous-échantillonnée.
+    // Mesurée APRÈS toutes les forces (interne Σ=0 + drag rectifié + stroke Σ=0) → c'est la
+    // poussée RFT non-filtrée. La texture (heave vs lisse) vit ici, pas dans v_COM (lissé par τ).
+    if (CFG.strokeLogThrust) {
+      this._sub = (this._sub || 0) + 1;
+      if (this._sub % 20 === 0) {
+        for (const poly of this.polygons) {
+          let ax = 0, ay = 0; const n = poly.n;
+          for (let i = 0; i < n; i++) { ax += poly.vax[i]; ay += poly.vay[i]; }
+          (poly._thrustLog || (poly._thrustLog = [])).push([ax / n, ay / n]);
+        }
+      }
+    }
+
     this.integrate();
   }
 }
@@ -993,7 +1201,7 @@ function drawSpatialHash() {
   if (!e.bs || !isFinite(e.Nx) || !isFinite(e.Ny)) return;
 
   push();
-  translate(width / 2, height / 2);
+  translate(width / 2 + panX, height / 2 + panY);
   scale(SCALE, SCALE);
   colorMode(RGB);
 
@@ -1080,13 +1288,13 @@ function drawInteractionPairs() {
 
   const drmax2 = e.drmax * e.drmax;
   let countRep = 0, countHard = 0, countSoft = 0;
-  const cursorX = (mouseX - width / 2) / SCALE;
-  const cursorY = (mouseY - height / 2) / SCALE;
+  const cursorX = (mouseX - width / 2 - panX) / SCALE;
+  const cursorY = (mouseY - height / 2 - panY) / SCALE;
   let focusPair = null;
   let focusDist2 = Infinity;
 
   push();
-  translate(width / 2, height / 2);
+  translate(width / 2 + panX, height / 2 + panY);
   scale(SCALE, SCALE);
   colorMode(RGB);
 
@@ -1231,6 +1439,130 @@ function drawFocusInfo(fp) {
   pop();
 }
 
+// ─── Mode observation : scènes + nageurs ───
+
+function obsOmega(f) { return 2 * Math.PI * f * CFG.dt; } // f (Hz) → rad/substep (régime propre f<1)
+
+function spawnSwimmer(cx, cy, opts = {}) {
+  const mode = opts.mode || obs.mode;
+  const aniso = opts.aniso !== undefined ? opts.aniso : obs.aniso;
+  const a = opts.a !== undefined ? opts.a : obs.a;
+  const f = opts.f !== undefined ? opts.f : obs.f;
+  ensemble.spawnCircle(cx, cy, 0.5, 48);
+  const p = ensemble.polygons[ensemble.polygons.length - 1];
+  p.v0Factor = 1; p.DrFactor = 1; p.khFactor = 1;
+  // kd = amorti critique 2√k → pas de ringing du drive (texture propre, cf. vérif Stage 2)
+  p.swim = { mode, a2: a, a3: opts.flip ? -a : a, omega: obsOmega(f), k: 1e4, kd: 2 * Math.sqrt(1e4), aniso, areaConserve: true };
+  p._isSwimmer = true;
+  return p;
+}
+
+function loadScene(name) {
+  obsScene = name;
+  ensemble = new Ensemble();
+  drag = null; paused = false; selectedIdx = -1;
+  panX = 0; panY = 0; // recentre la vue (R recadre quand un nageur a dérivé hors champ)
+  if (name === 'solo') {
+    SCALE = 220;
+    spawnSwimmer(0, 0); selectedIdx = 0;
+  } else if (name === 'texture') {            // heave vs lisse, côte à côte
+    SCALE = 170;
+    spawnSwimmer(-1.4, 0, { mode: 'amoeboid' });
+    spawnSwimmer(1.4, 0, { mode: 'traveling' });
+  } else if (name === 'wall') {               // LE MUR : iso bloquée | aniso nage (même stroke)
+    SCALE = 170;
+    spawnSwimmer(-1.4, 0, { mode: 'amoeboid', aniso: 1 });
+    spawnSwimmer(1.4, 0, { mode: 'amoeboid', aniso: obs.aniso });
+  } else if (name === 'aniso') {              // anisotropie croissante → vitesse croissante
+    SCALE = 150;
+    [1, 2, 4, 8].forEach((r, i) => spawnSwimmer(-3 + i * 2, 0, { mode: 'amoeboid', aniso: r }));
+  } else { // 'contact' — la scène historique (drag/pin/flèches/fronde)
+    obsScene = 'contact';
+    SCALE = 200;
+    ensemble.spawnCircle(-0.6, 0, 0.5, 48);
+    ensemble.spawnCircle(0.6, 0, 0.5, 48);
+    selectedIdx = 0;
+  }
+  for (const p of ensemble.polygons) { // init traînées + base de mesure de U
+    p.trail = [];
+    const c = p.centroid();
+    p._spawnC = { x: c.x, y: c.y }; p._spawnT = ensemble.t;
+  }
+}
+
+// applique a/f communs à tous les nageurs (préserve aniso/mode = contraste de scène)
+function applyObsAF() {
+  for (const p of ensemble.polygons) {
+    if (!p.swim) continue;
+    const sgn = p.swim.a3 < 0 ? -1 : 1;
+    p.swim.a2 = obs.a; p.swim.a3 = sgn * obs.a; p.swim.omega = obsOmega(obs.f);
+  }
+}
+
+// Overlay d'aide (touche ?) — liste tous les raccourcis actifs, groupés, avec leur état courant.
+function drawHelp() {
+  const rows = [
+    { h: 'SCÈNES' },
+    { k: '1', d: 'solo — nageur amoeboïde seul' },
+    { k: '2', d: 'texture — heave | lisse (côte à côte)' },
+    { k: '3', d: 'MUR — iso (bloquée) | aniso (nage)' },
+    { k: '4', d: 'aniso — 1·2·4·8 (vitesse croissante)' },
+    { k: '5', d: 'contact — drag / pin / flèches / fronde' },
+    { h: 'NAGEURS (réglages live)' },
+    { k: '[  ]', d: `amplitude  (${obs.a.toFixed(2)})` },
+    { k: ',  .', d: `fréquence  (${obs.f.toFixed(1)} Hz)` },
+    { k: ";  '", d: `anisotropie  (${obs.aniso})` },
+    { k: 'M', d: `cycle mode de nage  (${obs.mode})` },
+    { k: 'T', d: `traînées  (${obsTrails ? 'ON' : 'off'})` },
+    { h: 'VUE' },
+    { k: 'molette', d: 'zoom (ancré sur le curseur)' },
+    { k: 'B', d: `vue debug / creature  (${viewMode})` },
+    { k: 'R', d: 'recharge la scène (recentre la vue)' },
+    { k: 'Espace', d: `pause  (${paused ? 'EN PAUSE' : 'en cours'})` },
+    { h: 'CONTACT (scène 5)' },
+    { k: 'clic-G', d: 'glisser : sélection + drag' },
+    { k: 'clic-D', d: 'épingle / désépingle (PIN)' },
+    { k: 'flèches', d: `intent sur la sélection (F=${INTENT_FORCE})` },
+    { k: '=', d: 'spawn une créature au curseur' },
+    { h: 'DEBUG' },
+    { k: 'G', d: `grille spatial hash  (${showGrid ? 'ON' : 'off'})` },
+    { k: 'I', d: `paires d'interaction  (${showPairs ? 'ON' : 'off'})` },
+    { h: '' },
+    { k: '?', d: 'afficher / masquer cette aide' },
+  ];
+  push();
+  colorMode(RGB);
+  textSize(13);
+  textAlign(LEFT, TOP);
+  const lineH = 18, padX = 18;
+  const boxW = 430;
+  const boxH = rows.length * lineH + 30;
+  const boxX = (width - boxW) / 2;
+  const boxY = Math.max(16, (height - boxH) / 2);
+  noStroke();
+  fill(8, 10, 16, 238);
+  rect(boxX, boxY, boxW, boxH, 8);
+  noFill();
+  stroke(80, 110, 150, 200);
+  strokeWeight(1);
+  rect(boxX, boxY, boxW, boxH, 8);
+  noStroke();
+  let y = boxY + 15;
+  for (const r of rows) {
+    if (r.h !== undefined) {
+      fill(255, 210, 120);
+      text(r.h, boxX + padX, y);
+    } else {
+      fill(150, 200, 255);
+      text(r.k, boxX + padX, y);
+      fill(225);
+      text(r.d, boxX + padX + 92, y);
+    }
+    y += lineH;
+  }
+  pop();
+}
+
 // ─── p5.js setup & draw ───
 
 window.setup = function () {
@@ -1248,14 +1580,7 @@ window.setup = function () {
   }, { passive: false });
   document.addEventListener('gesturestart', (e) => e.preventDefault());
 
-  ensemble = new Ensemble();
-
-  // Étape 1 : deux créatures espacées au centre.
-  // Drag actif pour les déplacer. [=] pour spawner d'autres polygones si besoin.
-  ensemble.spawnCircle(-0.6, 0, 0.5, 48);
-  ensemble.spawnCircle(0.6, 0, 0.5, 48);
-
-  selectedIdx = 0;
+  loadScene('solo'); // mode observation : nageur amoeboïde seul. Touches 1-5 pour les scènes.
 };
 
 window.draw = function () {
@@ -1263,8 +1588,8 @@ window.draw = function () {
 
   // update drag target each frame
   if (drag) {
-    drag.targetX = (mouseX - width / 2) / SCALE + drag.offsetX;
-    drag.targetY = (mouseY - height / 2) / SCALE + drag.offsetY;
+    drag.targetX = (mouseX - width / 2 - panX) / SCALE + drag.offsetX;
+    drag.targetY = (mouseY - height / 2 - panY) / SCALE + drag.offsetY;
   }
 
   if (!paused) {
@@ -1286,6 +1611,16 @@ window.draw = function () {
     for (let s = 0; s < CFG.substeps; s++) {
       ensemble.step();
     }
+
+    // Mode observation — accumule la traînée du centroïde (1 pt/2 frames, cap 300) → voir la dérive.
+    if (obsTrails && frameCount % 2 === 0) {
+      for (const poly of ensemble.polygons) {
+        if (!poly.trail) poly.trail = [];
+        const c = poly.centroid();
+        poly.trail.push({ x: c.x, y: c.y });
+        if (poly.trail.length > 300) poly.trail.shift();
+      }
+    }
   }
 
   // Refresh spatial hash for display when paused (when running, step() does it).
@@ -1297,9 +1632,25 @@ window.draw = function () {
 
   // ─── Render ───
   push();
-  translate(width / 2, height / 2);
+  translate(width / 2 + panX, height / 2 + panY);
   scale(SCALE, SCALE);
   strokeWeight(1 / SCALE);
+
+  // Traînées (mode observation) — sous les créatures, à la teinte de chacune, fade vers la queue.
+  if (obsTrails) {
+    colorMode(HSB, 360, 100, 100, 255);
+    noFill();
+    strokeWeight(1.5 / SCALE);
+    for (let p = 0; p < ensemble.polygons.length; p++) {
+      const poly = ensemble.polygons[p];
+      if (!poly.trail || poly.trail.length < 2) continue;
+      const hue = HUES[p % HUES.length];
+      for (let i = 1; i < poly.trail.length; i++) {
+        stroke(hue, 50, 90, (i / poly.trail.length) * 130);
+        line(poly.trail[i - 1].x, poly.trail[i - 1].y, poly.trail[i].x, poly.trail[i].y);
+      }
+    }
+  }
 
   for (let p = 0; p < ensemble.polygons.length; p++) {
     const poly = ensemble.polygons[p];
@@ -1447,33 +1798,40 @@ window.draw = function () {
     ? `Pairs: rep ${pc.rep} (red) | hardening ${pc.hard} (yellow) | softening ${pc.soft} (green)`
     : '';
 
+  const swimLines = ensemble.polygons.map((poly, p) => {
+    if (!poly.swim) return null;
+    const c = poly.centroid();
+    const dts = ensemble.t - (poly._spawnT || 0);
+    const dist = poly._spawnC ? Math.hypot(c.x - poly._spawnC.x, c.y - poly._spawnC.y) : 0;
+    const U = dts > 0.05 ? dist / dts : 0;
+    return `   #${p + 1}  ${poly.swim.mode.padEnd(9)} aniso ${poly.swim.aniso}   U = ${U.toFixed(3)} diam/s`;
+  }).filter(Boolean);
+
   const lines = [
-    `PolyHoop JS — project-e bench`,
-    `FPS: ${frameRate().toFixed(0)} | Polygons: ${ensemble.polygons.length} | Verts: ${totalVerts} | Substeps: ${CFG.substeps}`,
-    `t = ${ensemble.t.toFixed(4)}`,
+    `proto-e — mode observation   [scène : ${obsScene}]`,
+    `FPS ${frameRate().toFixed(0)} | polys ${ensemble.polygons.length} | verts ${totalVerts} | substeps ${CFG.substeps} | t ${ensemble.t.toFixed(2)}`,
     ``,
-    `[L-click+drag]  select + drag (sel: #${selectedIdx + 1})`,
-    `[R-click]       toggle PIN (ancre fixe, sans maintien)`,
-    `[Arrows]      apply force to selected (F=${INTENT_FORCE})`,
-    `[Space]       pause ${paused ? '(PAUSED)' : ''}`,
-    `[R]           reset`,
-    `[=]           spawn circle at cursor`,
-    `[G]           spatial hash grid ${showGrid ? '(ON)' : '(off)'}`,
-    `[I]           interaction pairs ${showPairs ? '(ON)' : '(off)'}`,
-    `[B]           view mode: ${viewMode}`,
-    drag ? `Dragging #${drag.polyIdx + 1}` : '',
-    gridStats,
-    pairsStats,
+    `SCÈNES   [1] solo   [2] texture (heave | lisse)   [3] MUR (iso | aniso)`,
+    `         [4] aniso 1·2·4·8   [5] contact (drag/pin/flèches/fronde)`,
+    ``,
+    `NAGEURS  amp ${obs.a.toFixed(2)} [ ]    f ${obs.f.toFixed(1)} Hz , .    aniso ${obs.aniso} ; '    mode [M] ${obs.mode}`,
+    `         [T] traînées ${obsTrails ? 'ON' : 'off'}    [B] vue ${viewMode}    [Espace] pause${paused ? ' ⏸' : ''}    [R] recharge    [?] aide`,
   ];
+  if (swimLines.length) lines.push('', ...swimLines);
+  if (obsScene === 'contact') lines.push('', `contact : clic-G drag · clic-D PIN · flèches intent (F=${INTENT_FORCE}) · [=] spawn`);
+  if (gridStats) lines.push('', gridStats);
+  if (pairsStats) lines.push(pairsStats);
   let y = 10;
   for (const line of lines) { text(line, 10, y); y += 14; }
+
+  if (showHelp) drawHelp();
 };
 
 // ─── Interaction ───
 
 window.mousePressed = function () {
-  const sx = (mouseX - width / 2) / SCALE;
-  const sy = (mouseY - height / 2) / SCALE;
+  const sx = (mouseX - width / 2 - panX) / SCALE;
+  const sy = (mouseY - height / 2 - panY) / SCALE;
 
   // Clic DROIT = toggle PIN : épingle/désépingle un polygone à sa position courante,
   // SANS changer selectedIdx et SANS maintien (ergonomie trackpad). Banc Brique 0 :
@@ -1517,18 +1875,31 @@ window.keyPressed = function () {
     paused = !paused;
     return;
   }
+  if (key === '?') { showHelp = !showHelp; return; } // overlay des raccourcis
   const k = typeof key === 'string' ? key.toLowerCase() : '';
-  if (k === 'r') {
-    ensemble = new Ensemble();
-    ensemble.spawnCircle(-0.6, 0, 0.5, 48);
-    ensemble.spawnCircle(0.6, 0, 0.5, 48);
-    selectedIdx = 0;
-    drag = null;
+  if (k === 'r') { loadScene(obsScene); return; } // recharge la scène courante
+  // ─── Scènes du mode observation ───
+  if (key === '1') { loadScene('solo'); return; }
+  if (key === '2') { loadScene('texture'); return; }
+  if (key === '3') { loadScene('wall'); return; }
+  if (key === '4') { loadScene('aniso'); return; }
+  if (key === '5') { loadScene('contact'); return; }
+  // ─── Réglages live des nageurs (a/f communs ; aniso/mode écrasent le contraste de scène) ───
+  if (key === '[') { obs.a = Math.max(0.02, +(obs.a - 0.02).toFixed(2)); applyObsAF(); return; }
+  if (key === ']') { obs.a = Math.min(0.40, +(obs.a + 0.02).toFixed(2)); applyObsAF(); return; }
+  if (key === ',') { obs.f = Math.max(0.1, +(obs.f - 0.1).toFixed(1)); applyObsAF(); return; }
+  if (key === '.') { obs.f = Math.min(2.0, +(obs.f + 0.1).toFixed(1)); applyObsAF(); return; }
+  if (key === ';') { obs.aniso = Math.max(1, obs.aniso / 2); for (const p of ensemble.polygons) if (p.swim) p.swim.aniso = obs.aniso; return; }
+  if (key === "'") { obs.aniso = Math.min(32, obs.aniso * 2); for (const p of ensemble.polygons) if (p.swim) p.swim.aniso = obs.aniso; return; }
+  if (k === 'm') {
+    obs.mode = OBS_MODES[(OBS_MODES.indexOf(obs.mode) + 1) % OBS_MODES.length];
+    for (const p of ensemble.polygons) if (p.swim) p.swim.mode = obs.mode;
     return;
   }
+  if (k === 't') { obsTrails = !obsTrails; if (obsTrails) for (const p of ensemble.polygons) p.trail = []; return; }
   if (k === '=' || k === '+') {
-    const sx = (mouseX - width / 2) / SCALE;
-    const sy = (mouseY - height / 2) / SCALE;
+    const sx = (mouseX - width / 2 - panX) / SCALE;
+    const sy = (mouseY - height / 2 - panY) / SCALE;
     ensemble.spawnCircle(sx, sy, 0.5, 48);
     return;
   }
@@ -1548,8 +1919,13 @@ window.keyPressed = function () {
 
 window.mouseWheel = function (e) {
   const factor = e.delta > 0 ? 0.9 : 1.1;
-  SCALE *= factor;
-  SCALE = Math.max(20, Math.min(8000, SCALE));
+  // Zoom ANCRÉ SUR LE CURSEUR : le point du monde sous le curseur reste sous le curseur.
+  // (on lit le monde sous le curseur, on rescale, on recale le pan pour fixer ce point)
+  const wx = (mouseX - width / 2 - panX) / SCALE;
+  const wy = (mouseY - height / 2 - panY) / SCALE;
+  SCALE = Math.max(20, Math.min(8000, SCALE * factor));
+  panX = mouseX - width / 2 - SCALE * wx;
+  panY = mouseY - height / 2 - SCALE * wy;
   return false;
 };
 
