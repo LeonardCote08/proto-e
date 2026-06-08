@@ -184,8 +184,14 @@ let viewMode = 'debug'; // 'debug' | 'creature' — toggle via [B]
 let obsScene = 'contact';     // scène courante (boot = contact, l'historique)
 let obsTrails = true;         // traînées ON/OFF (touche T)
 let showHelp = false;         // overlay des raccourcis (touche ?)
+let helpX = null, helpY = null; // position écran de l'overlay (null = défaut, côté droit)
+let helpDrag = null;          // état de drag de l'overlay : { dx, dy } | null
+let helpRect = null;          // bornes écran de l'overlay (hit-test du drag), posées par drawHelp
 const obs = { a: 0.20, f: 1.0, aniso: 4, mode: 'amoeboid' }; // réglages live communs aux nageurs
-const OBS_MODES = ['amoeboid', 'traveling', 'standing', 'flagellar']; // cycle via M
+const OBS_MODES = ['amoeboid', 'flagellar']; // cycle via M. traveling éliminé ; standing = contrôle
+                                             // réciproque (ne nage pas) → hors cycle, dispo en headless.
+let frondeAnchor = { x: 0, y: 0 }; // centre du rim (ancrage) pour le drive orbital de la scène fronde
+let frondeF = 40;                  // force du drive tangentiel (réglable S/D dans la scène fronde)
 
 // ─── Vector helpers (inline, no class overhead) ───
 
@@ -1476,7 +1482,18 @@ function loadScene(name) {
   } else if (name === 'aniso') {              // anisotropie croissante → vitesse croissante
     SCALE = 150;
     [1, 2, 4, 8].forEach((r, i) => spawnSwimmer(-3 + i * 2, 0, { mode: 'amoeboid', aniso: r }));
-  } else { // 'contact' — la scène historique (drag/pin/flèches/fronde)
+  } else if (name === 'fronde') {             // LA FRONDE qui n'arrache pas — A SPAWNÉE À PART, poussée sur le rim, puis tangentiel
+    SCALE = 115;
+    ensemble.spawnCircle(0, 0, 2.0, 96);      // B = gros rim épinglé (la "colonie")
+    ensemble.spawnCircle(-4.0, 0, 0.5, 48);   // A = bien SÉPARÉE (gap 1.5 wu) — aucune fusion au spawn
+    for (const p of ensemble.polygons) { p.v0Factor = 1; p.DrFactor = 1; p.khFactor = 1; }
+    const B = ensemble.polygons[0], A = ensemble.polygons[1];
+    const cb = B.centroid();
+    B.pinned = true; B.pinX = cb.x; B.pinY = cb.y;
+    frondeAnchor = { x: cb.x, y: cb.y };
+    A._fronde = true; A._frondeOrbiting = false; A._frondeR0 = 0; // commence en phase d'APPROCHE
+    selectedIdx = 1;
+  } else { // 'contact' — la scène historique (drag/pin/flèches)
     obsScene = 'contact';
     SCALE = 200;
     ensemble.spawnCircle(-0.6, 0, 0.5, 48);
@@ -1507,11 +1524,12 @@ function drawHelp() {
     { k: '2', d: 'texture — heave | lisse (côte à côte)' },
     { k: '3', d: 'MUR — iso (bloquée) | aniso (nage)' },
     { k: '4', d: 'aniso — 1·2·4·8 (vitesse croissante)' },
-    { k: '5', d: 'contact — drag / pin / flèches / fronde' },
+    { k: '5', d: 'contact — drag / pin / flèches' },
+    { k: '6', d: 'FRONDE — drive tangentiel ; au-delà du seuil elle s\'arrache (S/D = force)' },
     { h: 'NAGEURS (réglages live)' },
-    { k: '[  ]', d: `amplitude  (${obs.a.toFixed(2)})` },
-    { k: ',  .', d: `fréquence  (${obs.f.toFixed(1)} Hz)` },
-    { k: ";  '", d: `anisotropie  (${obs.aniso})` },
+    { k: 'S  D', d: `amplitude  (${obs.a.toFixed(2)})` },
+    { k: 'H  J', d: `fréquence  (${obs.f.toFixed(1)} Hz)` },
+    { k: 'K  L', d: `anisotropie  (${obs.aniso})` },
     { k: 'M', d: `cycle mode de nage  (${obs.mode})` },
     { k: 'T', d: `traînées  (${obsTrails ? 'ON' : 'off'})` },
     { h: 'VUE' },
@@ -1537,8 +1555,9 @@ function drawHelp() {
   const lineH = 18, padX = 18;
   const boxW = 430;
   const boxH = rows.length * lineH + 30;
-  const boxX = (width - boxW) / 2;
-  const boxY = Math.max(16, (height - boxH) / 2);
+  if (helpX === null) { helpX = width - boxW - 20; helpY = Math.max(16, (height - boxH) / 2); } // défaut : côté droit
+  const boxX = helpX, boxY = helpY;
+  helpRect = { x: boxX, y: boxY, w: boxW, h: boxH }; // exposé pour le hit-test du drag (mousePressed)
   noStroke();
   fill(8, 10, 16, 238);
   rect(boxX, boxY, boxW, boxH, 8);
@@ -1592,6 +1611,16 @@ window.draw = function () {
     drag.targetY = (mouseY - height / 2 - panY) / SCALE + drag.offsetY;
   }
 
+  // repositionne l'overlay d'aide pendant son drag (clampé pour rester visible)
+  if (helpDrag) {
+    helpX = mouseX - helpDrag.dx;
+    helpY = mouseY - helpDrag.dy;
+    if (helpRect) {
+      helpX = Math.max(-helpRect.w + 80, Math.min(width - 80, helpX));
+      helpY = Math.max(0, Math.min(height - 40, helpY));
+    }
+  }
+
   if (!paused) {
     // Couche d'input — clavier → intent de la créature sélectionnée, AVANT la physique.
     // L'intent est une propriété de la créature (poly.intentX/intentY) ; step() le
@@ -1603,6 +1632,29 @@ window.draw = function () {
       if (keyIsDown(RIGHT_ARROW)) poly.intentX += INTENT_FORCE;
       if (keyIsDown(UP_ARROW))    poly.intentY -= INTENT_FORCE;
       if (keyIsDown(DOWN_ARROW))  poly.intentY += INTENT_FORCE;
+    }
+
+    // Scène fronde — deux phases. APPROCHE : A spawnée à part est poussée RADIALEMENT vers le rim,
+    // jusqu'au contact (on voit deux créatures distinctes se rencontrer, pas un spawn fusionné).
+    // ORBITE (verrouillée au 1er contact) : drive TANGENTIEL ré-aligné chaque frame (le mécanisme
+    // exact du banc) ; l'intent est projeté strictement tangentiel au contact → A ne peut que glisser.
+    if (obsScene === 'fronde') {
+      for (const poly of ensemble.polygons) {
+        if (!poly._fronde) continue;
+        const c = poly.centroid();
+        let dx = c.x - frondeAnchor.x, dy = c.y - frondeAnchor.y;
+        const dl = Math.hypot(dx, dy) || 1; const nx = dx / dl, ny = dy / dl; // radial sortant
+        let inContact = false;
+        for (let i = 0; i < poly.n; i++) if (poly.vInContact[i]) { inContact = true; break; }
+        if (poly._frondeOrbiting || inContact) {
+          if (!poly._frondeOrbiting) { poly._frondeOrbiting = true; poly._frondeR0 = dl; } // verrou + distance d'accroche
+          poly.intentX = -ny * frondeF;       // tangent (orbite)
+          poly.intentY = nx * frondeF;
+        } else {
+          poly.intentX = -nx * frondeF * 0.6; // approche : pousse doucement vers le rim
+          poly.intentY = -ny * frondeF * 0.6;
+        }
+      }
     }
 
     // Étape 3a — update wander state une fois par draw frame
@@ -1811,13 +1863,27 @@ window.draw = function () {
     `proto-e — mode observation   [scène : ${obsScene}]`,
     `FPS ${frameRate().toFixed(0)} | polys ${ensemble.polygons.length} | verts ${totalVerts} | substeps ${CFG.substeps} | t ${ensemble.t.toFixed(2)}`,
     ``,
-    `SCÈNES   [1] solo   [2] texture (heave | lisse)   [3] MUR (iso | aniso)`,
-    `         [4] aniso 1·2·4·8   [5] contact (drag/pin/flèches/fronde)`,
+    `SCÈNES   [1] solo   [2] texture (heave|lisse)   [3] MUR (iso|aniso)   [6] FRONDE`,
+    `         [4] aniso 1·2·4·8   [5] contact (drag/pin/flèches)`,
     ``,
-    `NAGEURS  amp ${obs.a.toFixed(2)} [ ]    f ${obs.f.toFixed(1)} Hz , .    aniso ${obs.aniso} ; '    mode [M] ${obs.mode}`,
+    `NAGEURS  amp ${obs.a.toFixed(2)} S/D    f ${obs.f.toFixed(1)} Hz H/J    aniso ${obs.aniso} K/L    mode [M] ${obs.mode}`,
     `         [T] traînées ${obsTrails ? 'ON' : 'off'}    [B] vue ${viewMode}    [Espace] pause${paused ? ' ⏸' : ''}    [R] recharge    [?] aide`,
   ];
   if (swimLines.length) lines.push('', ...swimLines);
+  if (obsScene === 'fronde') {
+    const A = ensemble.polygons.find(p => p._fronde);
+    if (A) {
+      const c = A.centroid();
+      let vx = 0, vy = 0; for (let i = 0; i < A.n; i++) { vx += A.vvx[i]; vy += A.vvy[i]; } vx /= A.n; vy /= A.n;
+      const eloign = A._frondeOrbiting ? Math.hypot(c.x - frondeAnchor.x, c.y - frondeAnchor.y) - (A._frondeR0 || 0) : 0;
+      const torn = eloign > 1;
+      const phase = !A._frondeOrbiting ? 'approche du rim' : (torn ? "ARRACHÉE ! la fronde l'a détachée" : 'orbite, collée au rim');
+      lines.push('', `FRONDE — ${phase}   drive ${frondeF.toFixed(0)}  (S/D = ± force)`,
+        `   v ${Math.hypot(vx, vy).toFixed(1)}    éloignement du rim ${eloign >= 0 ? '+' : ''}${eloign.toFixed(2)} diam`,
+        `   A spawnée À PART, poussée sur le rim CONVEXE, puis drivée tangentiellement.`,
+        `   → faible force : orbite collée.  Pousse D au-delà de ~50 : elle S'ARRACHE.`);
+    }
+  }
   if (obsScene === 'contact') lines.push('', `contact : clic-G drag · clic-D PIN · flèches intent (F=${INTENT_FORCE}) · [=] spawn`);
   if (gridStats) lines.push('', gridStats);
   if (pairsStats) lines.push(pairsStats);
@@ -1830,6 +1896,14 @@ window.draw = function () {
 // ─── Interaction ───
 
 window.mousePressed = function () {
+  // Drag de l'overlay d'aide : prioritaire quand il est affiché et qu'on clique dessus.
+  if (showHelp && helpRect &&
+      mouseX >= helpRect.x && mouseX <= helpRect.x + helpRect.w &&
+      mouseY >= helpRect.y && mouseY <= helpRect.y + helpRect.h) {
+    helpDrag = { dx: mouseX - helpX, dy: mouseY - helpY };
+    return;
+  }
+
   const sx = (mouseX - width / 2 - panX) / SCALE;
   const sy = (mouseY - height / 2 - panY) / SCALE;
 
@@ -1868,6 +1942,7 @@ window.mousePressed = function () {
 
 window.mouseReleased = function () {
   drag = null;
+  helpDrag = null;
 };
 
 window.keyPressed = function () {
@@ -1884,13 +1959,14 @@ window.keyPressed = function () {
   if (key === '3') { loadScene('wall'); return; }
   if (key === '4') { loadScene('aniso'); return; }
   if (key === '5') { loadScene('contact'); return; }
+  if (key === '6') { loadScene('fronde'); return; }
   // ─── Réglages live des nageurs (a/f communs ; aniso/mode écrasent le contraste de scène) ───
-  if (key === '[') { obs.a = Math.max(0.02, +(obs.a - 0.02).toFixed(2)); applyObsAF(); return; }
-  if (key === ']') { obs.a = Math.min(0.40, +(obs.a + 0.02).toFixed(2)); applyObsAF(); return; }
-  if (key === ',') { obs.f = Math.max(0.1, +(obs.f - 0.1).toFixed(1)); applyObsAF(); return; }
-  if (key === '.') { obs.f = Math.min(2.0, +(obs.f + 0.1).toFixed(1)); applyObsAF(); return; }
-  if (key === ';') { obs.aniso = Math.max(1, obs.aniso / 2); for (const p of ensemble.polygons) if (p.swim) p.swim.aniso = obs.aniso; return; }
-  if (key === "'") { obs.aniso = Math.min(32, obs.aniso * 2); for (const p of ensemble.polygons) if (p.swim) p.swim.aniso = obs.aniso; return; }
+  if (k === 's') { if (obsScene === 'fronde') { frondeF = Math.max(0, frondeF - 15); } else { obs.a = Math.max(0.02, +(obs.a - 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude − / fronde drive −
+  if (k === 'd') { if (obsScene === 'fronde') { frondeF = Math.min(400, frondeF + 15); } else { obs.a = Math.min(0.40, +(obs.a + 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude + / fronde drive +
+  if (k === 'h') { obs.f = Math.max(0.1, +(obs.f - 0.1).toFixed(1)); applyObsAF(); return; }   // fréquence −
+  if (k === 'j') { obs.f = Math.min(2.0, +(obs.f + 0.1).toFixed(1)); applyObsAF(); return; }   // fréquence +
+  if (k === 'k') { obs.aniso = Math.max(1, obs.aniso / 2); for (const p of ensemble.polygons) if (p.swim) p.swim.aniso = obs.aniso; return; }  // anisotropie −
+  if (k === 'l') { obs.aniso = Math.min(32, obs.aniso * 2); for (const p of ensemble.polygons) if (p.swim) p.swim.aniso = obs.aniso; return; } // anisotropie +
   if (k === 'm') {
     obs.mode = OBS_MODES[(OBS_MODES.indexOf(obs.mode) + 1) % OBS_MODES.length];
     for (const p of ensemble.polygons) if (p.swim) p.swim.mode = obs.mode;
@@ -1929,7 +2005,7 @@ window.mouseWheel = function (e) {
   return false;
 };
 
-window.windowResized = function () { resizeCanvas(windowWidth, windowHeight); };
+window.windowResized = function () { resizeCanvas(windowWidth, windowHeight); helpX = null; helpY = null; };
 
 // ─── Export headless (Node) — zéro effet dans le navigateur (module undefined). ───
 // Permet à un banc de test Node de charger la physique sans le rendu p5.
