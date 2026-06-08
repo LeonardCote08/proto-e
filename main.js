@@ -1463,6 +1463,31 @@ function spawnSwimmer(cx, cy, opts = {}) {
   return p;
 }
 
+// Scène mémoire : une créature sculptée MARQUÉE (m lobes), aire normalisée, forme marquée = repos.
+// Elle ne tiendra PAS (le substrat n'a pas de mémoire de forme) → c'est le but de la démo.
+function spawnMarked(cx, cy, m, a, label) {
+  ensemble.spawnCircle(cx, cy, 0.5, 48);
+  const p = ensemble.polygons[ensemble.polygons.length - 1];
+  p.v0Factor = 1; p.DrFactor = 1; p.khFactor = 1;
+  const c = p.centroid();
+  for (let i = 0; i < p.n; i++) {
+    const th = Math.atan2(p.vy[i] - c.y, p.vx[i] - c.x);
+    const r = 0.5 * (1 + a * Math.cos(m * th));
+    p.vx[i] = c.x + r * Math.cos(th); p.vy[i] = c.y + r * Math.sin(th);
+  }
+  const sc = Math.sqrt((Math.PI * 0.25) / Math.abs(p.area())); // normalise l'aire → même taille
+  for (let i = 0; i < p.n; i++) { p.vx[i] = c.x + (p.vx[i] - c.x) * sc; p.vy[i] = c.y + (p.vy[i] - c.y) * sc; }
+  const L0 = []; // la forme marquée EST l'état de repos (l0, A0 recalculés dessus)
+  for (let i = p.n - 1, j = 0; j < p.n; i = j++) L0.push(Math.hypot(p.vx[j] - p.vx[i], p.vy[j] - p.vy[i]));
+  p.l0 = L0; p.l0_base = [...L0]; p.A0 = p.area();
+  p._markGhost = []; // silhouette marquée figée (le fantôme orange)
+  for (let i = 0; i < p.n; i++) p._markGhost.push({ x: p.vx[i], y: p.vy[i] });
+  p._markLabel = label;
+  return p;
+}
+
+function polyCircularity(p) { const per = p.perimeter(); return per * per / (4 * Math.PI * Math.abs(p.area())); }
+
 function loadScene(name) {
   obsScene = name;
   ensemble = new Ensemble();
@@ -1493,6 +1518,13 @@ function loadScene(name) {
     frondeAnchor = { x: cb.x, y: cb.y };
     A._fronde = true; A._frondeOrbiting = false; A._frondeR0 = 0; // commence en phase d'APPROCHE
     selectedIdx = 1;
+  } else if (name === 'memory') {             // MÉMOIRE DE FORME : le substrat n'en a aucune → tout s'arrondit
+    SCALE = 135;
+    spawnMarked(-3, 0, 2, 0.40, 'ellipse');
+    spawnMarked(-1, 0, 3, 0.40, '3 lobes');
+    spawnMarked(1, 0, 5, 0.35, 'gnarled');
+    spawnMarked(3, 0, 2, 0.60, 'tres marque');
+    // pas de stroke ni d'intent : on les REGARDE relaxer vers le cercle-nouveau-né
   } else { // 'contact' — la scène historique (drag/pin/flèches)
     obsScene = 'contact';
     SCALE = 200;
@@ -1526,6 +1558,7 @@ function drawHelp() {
     { k: '4', d: 'aniso — 1·2·4·8 (vitesse croissante)' },
     { k: '5', d: 'contact — drag / pin / flèches' },
     { k: '6', d: 'FRONDE — drive tangentiel ; au-delà du seuil elle s\'arrache (S/D = force)' },
+    { k: '7', d: 'MÉMOIRE — les corps marqués oublient leur forme, retournent au cercle' },
     { h: 'NAGEURS (réglages live)' },
     { k: 'S  D', d: `amplitude  (${obs.a.toFixed(2)})` },
     { k: 'H  J', d: `fréquence  (${obs.f.toFixed(1)} Hz)` },
@@ -1704,6 +1737,17 @@ window.draw = function () {
     }
   }
 
+  // Fantômes (scène mémoire) : la silhouette MARQUÉE initiale, que le corps QUITTE en s'arrondissant.
+  if (obsScene === 'memory') {
+    colorMode(RGB); noFill(); stroke(210, 160, 80, 120); strokeWeight(1.4 / SCALE);
+    for (const poly of ensemble.polygons) {
+      if (!poly._markGhost) continue;
+      beginShape();
+      for (const g of poly._markGhost) vertex(g.x, g.y);
+      endShape(CLOSE);
+    }
+  }
+
   for (let p = 0; p < ensemble.polygons.length; p++) {
     const poly = ensemble.polygons[p];
     const hue = HUES[p % HUES.length];
@@ -1863,7 +1907,7 @@ window.draw = function () {
     `proto-e — mode observation   [scène : ${obsScene}]`,
     `FPS ${frameRate().toFixed(0)} | polys ${ensemble.polygons.length} | verts ${totalVerts} | substeps ${CFG.substeps} | t ${ensemble.t.toFixed(2)}`,
     ``,
-    `SCÈNES   [1] solo   [2] texture (heave|lisse)   [3] MUR (iso|aniso)   [6] FRONDE`,
+    `SCÈNES   [1] solo   [2] texture (heave|lisse)   [3] MUR (iso|aniso)   [6] FRONDE   [7] MÉMOIRE`,
     `         [4] aniso 1·2·4·8   [5] contact (drag/pin/flèches)`,
     ``,
     `NAGEURS  amp ${obs.a.toFixed(2)} S/D    f ${obs.f.toFixed(1)} Hz H/J    aniso ${obs.aniso} K/L    mode [M] ${obs.mode}`,
@@ -1883,6 +1927,16 @@ window.draw = function () {
         `   A spawnée À PART, poussée sur le rim CONVEXE, puis drivée tangentiellement.`,
         `   → faible force : orbite collée.  Pousse D au-delà de ~50 : elle S'ARRACHE.`);
     }
+  }
+  if (obsScene === 'memory') {
+    lines.push('', `MÉMOIRE DE FORME — le substrat n'en a AUCUNE`);
+    for (const poly of ensemble.polygons) {
+      if (!poly._markGhost) continue;
+      lines.push(`   ${(poly._markLabel || '').padEnd(12)} circularité ${polyCircularity(poly).toFixed(2)}  → 1.00 (rond / neuf)`);
+    }
+    lines.push(`   contour orange = la forme MARQUÉE de départ ; le corps la QUITTE,`,
+      `   se lisse vers le cercle-nouveau-né. « le corps oublie sa vie. »`,
+      `   (gam + aire arrondissent tout ; kb/bending déclaré mais NON implémenté)`);
   }
   if (obsScene === 'contact') lines.push('', `contact : clic-G drag · clic-D PIN · flèches intent (F=${INTENT_FORCE}) · [=] spawn`);
   if (gridStats) lines.push('', gridStats);
@@ -1960,6 +2014,7 @@ window.keyPressed = function () {
   if (key === '4') { loadScene('aniso'); return; }
   if (key === '5') { loadScene('contact'); return; }
   if (key === '6') { loadScene('fronde'); return; }
+  if (key === '7') { loadScene('memory'); return; }
   // ─── Réglages live des nageurs (a/f communs ; aniso/mode écrasent le contraste de scène) ───
   if (k === 's') { if (obsScene === 'fronde') { frondeF = Math.max(0, frondeF - 15); } else { obs.a = Math.max(0.02, +(obs.a - 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude − / fronde drive −
   if (k === 'd') { if (obsScene === 'fronde') { frondeF = Math.min(400, frondeF + 15); } else { obs.a = Math.min(0.40, +(obs.a + 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude + / fronde drive +
