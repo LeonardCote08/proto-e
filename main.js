@@ -187,11 +187,12 @@ let showHelp = false;         // overlay des raccourcis (touche ?)
 let helpX = null, helpY = null; // position écran de l'overlay (null = défaut, côté droit)
 let helpDrag = null;          // état de drag de l'overlay : { dx, dy } | null
 let helpRect = null;          // bornes écran de l'overlay (hit-test du drag), posées par drawHelp
-const obs = { a: 0.20, f: 1.0, aniso: 4, mode: 'amoeboid' }; // réglages live communs aux nageurs
+const obs = { a: 0.18, f: 1.0, aniso: 4, mode: 'amoeboid' }; // réglages live communs aux nageurs
 const OBS_MODES = ['amoeboid', 'flagellar']; // cycle via M. traveling éliminé ; standing = contrôle
                                              // réciproque (ne nage pas) → hors cycle, dispo en headless.
 let frondeAnchor = { x: 0, y: 0 }; // centre du rim (ancrage) pour le drive orbital de la scène fronde
 let frondeF = 40;                  // force du drive tangentiel (réglable S/D dans la scène fronde)
+let callGlow = { x: 4, y: -1 };    // position de la lueur (scène appel) — suit le curseur
 
 // ─── Vector helpers (inline, no class overhead) ───
 
@@ -981,6 +982,7 @@ class Ensemble {
         const areaConserve = s ? s.areaConserve : CFG.strokeAreaConserve;
         const travelN = s ? (s.travelN || 3) : CFG.strokeTravelN;
         const flagM = s ? (s.flagM || CFG.strokeM) : CFG.strokeM;
+        const theta0 = s ? (s.theta0 || 0) : 0; // axe d'orientation de la nage (steering : gradient → axe, jamais une force)
         const n = poly.n;
         // Snapshot matériel (angle, rayon de repos, offsets de repos) une fois (gelé).
         if (!poly._mTheta || poly._mTheta.length !== n) {
@@ -1011,19 +1013,23 @@ class Ensemble {
         for (let i = 0; i < n; i++) {
           let tx, ty;
           if (mode === 'flagellar') {
-            // flagellaire : offset latéral lab-y ∝ sin(2π·M·x_repos/span − ψ), cible = repos + offset
-            const off = a2 * poly._mR0[i] * Math.sin(2 * Math.PI * flagM * (poly._mX0[i] - poly._mXmin) / poly._mXspan - ps);
-            tx = cx + poly._mX0[i];
-            ty = cy + poly._mY0[i] + off;
+            // flagellaire ORIENTABLE par theta0 (steering, comme l'amoeboïde). Coordonnée d'onde =
+            // projection du repos sur l'axe ; offset latéral ⊥ à l'axe. theta0=0 → comportement d'origine.
+            const ca = Math.cos(theta0), sa = Math.sin(theta0);
+            const sCoord = poly._mX0[i] * ca + poly._mY0[i] * sa;
+            const off = a2 * poly._mR0[i] * Math.sin(2 * Math.PI * flagM * (sCoord - poly._mXmin) / poly._mXspan - ps);
+            tx = cx + poly._mX0[i] - off * sa; // offset latéral perpendiculaire à l'axe
+            ty = cy + poly._mY0[i] + off * ca;
           } else {
             const th = poly._mTheta[i];
             let eps;
             if (mode === 'travelN') {
               eps = a2 * Math.cos(travelN * th - ps); // onde radiale voyageuse (tourne)
             } else {
-              const c2 = Math.cos(2 * th), c3 = Math.cos(3 * th);
+              const tha = th - theta0; // axe de nage orienté par theta0 (le steering chimiotactique)
+              const c2 = Math.cos(2 * tha), c3 = Math.cos(3 * tha);
               if (mode === 'traveling') {
-                eps = a2 * Math.cos(2 * th - ps) + a3 * Math.cos(3 * th - ps) - areaOff;
+                eps = a2 * Math.cos(2 * tha - ps) + a3 * Math.cos(3 * tha - ps) - areaOff;
               } else if (mode === 'standing') {
                 eps = (a2 * c2 + a3 * c3) * Math.cos(ps) - areaOff; // réciproque
               } else { // 'amoeboid' (Farutin/Wu) : patrons fixes, amplitudes en quadrature → heave
@@ -1525,6 +1531,13 @@ function loadScene(name) {
     spawnMarked(1, 0, 5, 0.35, 'gnarled');
     spawnMarked(3, 0, 2, 0.60, 'tres marque');
     // pas de stroke ni d'intent : on les REGARDE relaxer vers le cercle-nouveau-né
+  } else if (name === 'call') {                // L'APPEL : la créature oriente sa nage vers la lueur (le curseur)
+    SCALE = 150;
+    const A = spawnSwimmer(0, 0, { mode: 'amoeboid', aniso: 4 }); // amplitude = obs.a (défaut 0.18)
+    A._callSeeker = true;
+    callGlow = { x: 4, y: -1 };
+    selectedIdx = 0;
+    // perception → AXE de nage (jamais une force) : du désir lisible, pas un rayon-tracteur
   } else { // 'contact' — la scène historique (drag/pin/flèches)
     obsScene = 'contact';
     SCALE = 200;
@@ -1559,6 +1572,7 @@ function drawHelp() {
     { k: '5', d: 'contact — drag / pin / flèches' },
     { k: '6', d: 'FRONDE — drive tangentiel ; au-delà du seuil elle s\'arrache (S/D = force)' },
     { k: '7', d: 'MÉMOIRE — les corps marqués oublient leur forme, retournent au cercle' },
+    { k: '8', d: 'APPEL — la créature se nage vers la lueur (= ton curseur). Désir lisible.' },
     { h: 'NAGEURS (réglages live)' },
     { k: 'S  D', d: `amplitude  (${obs.a.toFixed(2)})` },
     { k: 'H  J', d: `fréquence  (${obs.f.toFixed(1)} Hz)` },
@@ -1690,9 +1704,36 @@ window.draw = function () {
       }
     }
 
+    // Scène appel — la lueur suit le curseur ; la créature PERÇOIT le gradient (direction vers la
+    // lueur) et oriente l'AXE de sa nage dessus (theta0). Elle se nage elle-même vers la lueur :
+    // désir LISIBLE, jamais une force sur le COM (le garde-fou anti-rayon-tracteur de PolyMorph).
+    if (obsScene === 'call') {
+      callGlow = { x: (mouseX - width / 2 - panX) / SCALE, y: (mouseY - height / 2 - panY) / SCALE };
+      for (const poly of ensemble.polygons) {
+        if (!poly._callSeeker || !poly.swim) continue;
+        const c = poly.centroid();
+        poly.swim.theta0 = Math.atan2(callGlow.y - c.y, callGlow.x - c.x) + Math.PI; // gradient → axe de nage
+      }
+    }
+
     // Étape 3a — update wander state une fois par draw frame
     // (theta, gain, force vector, sFace slide, eye s propagation)
     ensemble.updateWander();
+
+    // Scène appel — APRÈS le wander : les yeux se posent sur la LUEUR (« desire emerges in the looking »).
+    // Le regard regarde l'objet du désir, au lieu de suivre la vélocité bruitée du stroke (qui wobble).
+    if (obsScene === 'call') {
+      for (const poly of ensemble.polygons) {
+        if (!poly._callSeeker || !poly.eyes) continue;
+        const c = poly.centroid();
+        const ang = Math.atan2(callGlow.y - c.y, callGlow.x - c.x);
+        let dS = ((ang / (2 * Math.PI)) + 1) % 1 - poly.sFace;
+        if (dS > 0.5) dS -= 1; if (dS < -0.5) dS += 1;
+        poly.sFace = (poly.sFace + dS * 0.18 + 1) % 1; // slide doux : le regard se pose sur la lueur
+        for (const eye of poly.eyes) if (eye.sOffset !== undefined) eye.s = (poly.sFace + eye.sOffset + 1) % 1;
+      }
+    }
+
     for (let s = 0; s < CFG.substeps; s++) {
       ensemble.step();
     }
@@ -1746,6 +1787,13 @@ window.draw = function () {
       for (const g of poly._markGhost) vertex(g.x, g.y);
       endShape(CLOSE);
     }
+  }
+
+  // La lueur (scène appel) : halo chaud au curseur, vers lequel la créature se nage.
+  if (obsScene === 'call') {
+    colorMode(RGB); noStroke();
+    for (let r = 6; r >= 1; r--) { fill(255, 238, 175, 16); circle(callGlow.x, callGlow.y, r * 0.55); }
+    fill(255, 250, 220, 235); circle(callGlow.x, callGlow.y, 0.13);
   }
 
   for (let p = 0; p < ensemble.polygons.length; p++) {
@@ -1907,7 +1955,7 @@ window.draw = function () {
     `proto-e — mode observation   [scène : ${obsScene}]`,
     `FPS ${frameRate().toFixed(0)} | polys ${ensemble.polygons.length} | verts ${totalVerts} | substeps ${CFG.substeps} | t ${ensemble.t.toFixed(2)}`,
     ``,
-    `SCÈNES   [1] solo   [2] texture (heave|lisse)   [3] MUR (iso|aniso)   [6] FRONDE   [7] MÉMOIRE`,
+    `SCÈNES   [1] solo   [2] texture (heave|lisse)   [3] MUR (iso|aniso)   [6] FRONDE   [7] MÉMOIRE   [8] APPEL`,
     `         [4] aniso 1·2·4·8   [5] contact (drag/pin/flèches)`,
     ``,
     `NAGEURS  amp ${obs.a.toFixed(2)} S/D    f ${obs.f.toFixed(1)} Hz H/J    aniso ${obs.aniso} K/L    mode [M] ${obs.mode}`,
@@ -1937,6 +1985,15 @@ window.draw = function () {
     lines.push(`   contour orange = la forme MARQUÉE de départ ; le corps la QUITTE,`,
       `   se lisse vers le cercle-nouveau-né. « le corps oublie sa vie. »`,
       `   (gam + aire arrondissent tout ; kb/bending déclaré mais NON implémenté)`);
+  }
+  if (obsScene === 'call') {
+    const A = ensemble.polygons.find(p => p._callSeeker);
+    const d = A ? Math.hypot(A.centroid().x - callGlow.x, A.centroid().y - callGlow.y) : 0;
+    lines.push('', `L'APPEL — la lueur suit ton CURSEUR. Déplace-la, la créature te suit.`,
+      `   distance à la lueur ${d.toFixed(1)} diam`,
+      `   perception (gradient) → AXE de la nage → elle se NAGE vers la lueur.`,
+      `   aucune force sur elle : pas un rayon-tracteur, du désir qui rampe.`,
+      `   « carried by a momentum that dies, toward the glow »`);
   }
   if (obsScene === 'contact') lines.push('', `contact : clic-G drag · clic-D PIN · flèches intent (F=${INTENT_FORCE}) · [=] spawn`);
   if (gridStats) lines.push('', gridStats);
@@ -2015,6 +2072,7 @@ window.keyPressed = function () {
   if (key === '5') { loadScene('contact'); return; }
   if (key === '6') { loadScene('fronde'); return; }
   if (key === '7') { loadScene('memory'); return; }
+  if (key === '8') { loadScene('call'); return; }
   // ─── Réglages live des nageurs (a/f communs ; aniso/mode écrasent le contraste de scène) ───
   if (k === 's') { if (obsScene === 'fronde') { frondeF = Math.max(0, frondeF - 15); } else { obs.a = Math.max(0.02, +(obs.a - 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude − / fronde drive −
   if (k === 'd') { if (obsScene === 'fronde') { frondeF = Math.min(400, frondeF + 15); } else { obs.a = Math.min(0.40, +(obs.a + 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude + / fronde drive +
