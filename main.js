@@ -194,6 +194,8 @@ let frondeAnchor = { x: 0, y: 0 }; // centre du rim (ancrage) pour le drive orbi
 let frondeF = 40;                  // force du drive tangentiel (réglable S/D dans la scène fronde)
 let callGlow = { x: 4, y: -1 };    // position de la lueur (scène appel) — suit le curseur
 let callFrozen = false;            // 'f' (scène appel) fige la lueur → test du rasoir : source fixe
+let colonyPhase = '';              // scène colony : '' | 'settling' (agrégation) | 'awake'
+let colonySettle = 0;              // compteur de frames de la phase settling (agrégation scène colony)
 
 // ─── Vector helpers (inline, no class overhead) ───
 
@@ -1456,16 +1458,16 @@ function drawFocusInfo(fp) {
 
 function obsOmega(f) { return 2 * Math.PI * f * CFG.dt; } // f (Hz) → rad/substep (régime propre f<1)
 
+function swimConfig(o = {}) { // config de nage par défaut (obs) surchargée par o ; partagée spawnSwimmer / réveil colonie
+  const a = o.a !== undefined ? o.a : obs.a, f = o.f !== undefined ? o.f : obs.f;
+  // kd = amorti critique 2√k → pas de ringing du drive (texture propre, cf. vérif Stage 2)
+  return { mode: o.mode || obs.mode, a2: a, a3: o.flip ? -a : a, omega: obsOmega(f), k: 1e4, kd: 2 * Math.sqrt(1e4), aniso: o.aniso !== undefined ? o.aniso : obs.aniso, areaConserve: true };
+}
 function spawnSwimmer(cx, cy, opts = {}) {
-  const mode = opts.mode || obs.mode;
-  const aniso = opts.aniso !== undefined ? opts.aniso : obs.aniso;
-  const a = opts.a !== undefined ? opts.a : obs.a;
-  const f = opts.f !== undefined ? opts.f : obs.f;
   ensemble.spawnCircle(cx, cy, 0.5, 48);
   const p = ensemble.polygons[ensemble.polygons.length - 1];
   p.v0Factor = 1; p.DrFactor = 1; p.khFactor = 1;
-  // kd = amorti critique 2√k → pas de ringing du drive (texture propre, cf. vérif Stage 2)
-  p.swim = { mode, a2: a, a3: opts.flip ? -a : a, omega: obsOmega(f), k: 1e4, kd: 2 * Math.sqrt(1e4), aniso, areaConserve: true };
+  p.swim = swimConfig(opts);
   p._isSwimmer = true;
   return p;
 }
@@ -1539,6 +1541,15 @@ function loadScene(name) {
     callGlow = { x: 4, y: -1 };
     selectedIdx = 0;
     // perception → AXE de nage (jamais une force) : du désir lisible, pas un rayon-tracteur
+  } else if (name === 'colony') {              // COLONIE : grappe adhérée par agrégation DOUCE (spawn séparé → traction → mousse), ÉVEILLÉE & draggable
+    SCALE = 130;
+    const N = 13, sp = 1.1;                    // hex REMPLI mais SÉPARÉ (gaps → zéro région partagée → pas de fusion de verts ; cf. leçon scène 6)
+    const pts = [];
+    for (let i = -3; i <= 3; i++) for (let j = -3; j <= 3; j++) { const x = (i + j / 2) * sp, y = j * sp * 0.866; pts.push({ x, y, d: x * x + y * y }); }
+    pts.sort((a, b) => a.d - b.d);             // les N plus proches du centre → disque hex rempli
+    for (let k = 0; k < N; k++) { ensemble.spawnCircle(pts[k].x, pts[k].y, 0.5, 48); const p = ensemble.polygons[k]; p.v0Factor = 1; p.DrFactor = 1; p.khFactor = 1; }
+    colonyPhase = 'settling'; colonySettle = 0; // agrégation douce en mousse ÉVEILLÉE (draggable)
+    selectedIdx = 0;
   } else { // 'contact' — la scène historique (drag/pin/flèches)
     obsScene = 'contact';
     SCALE = 200;
@@ -1574,6 +1585,7 @@ function drawHelp() {
     { k: '6', d: 'FRONDE — drive tangentiel ; au-delà du seuil elle s\'arrache (S/D = force)' },
     { k: '7', d: 'MÉMOIRE — les corps marqués oublient leur forme, retournent au cercle' },
     { k: '8', d: 'APPEL — la créature se nage vers la lueur (= ton curseur). Désir lisible.' },
+    { k: '9', d: 'COLONIE — grappe adhérée (s\'agrège, éveillée, draggable)' },
     { h: 'NAGEURS (réglages live)' },
     { k: 'S  D', d: `amplitude  (${obs.a.toFixed(2)})` },
     { k: 'H  J', d: `fréquence  (${obs.f.toFixed(1)} Hz)` },
@@ -1703,6 +1715,19 @@ window.draw = function () {
           poly.intentX = -nx * frondeF * 0.6; // approche : pousse doucement vers le rim
           poly.intentY = -ny * frondeF * 0.6;
         }
+      }
+    }
+
+    // Scène colonie — phase 'settling' : traction DOUCE de chaque cellule vers le centre (= ton drag
+    // automatisé) puis RELÂCHE → elles ferment les gaps et déforment leurs interfaces en MOUSSE, qui
+    // se stabilise à l'équilibre adhésion/répulsion (banc : ~27/48 contacts, vmax→0). Résultat : grappe
+    // ÉVEILLÉE, calme et DRAGGABLE. Spawn séparé → zéro fusion de verts au spawn (leçon scène 6).
+    if (obsScene === 'colony' && colonyPhase === 'settling') {
+      const K = colonySettle < 10 ? 10 : 0;     // traction douce 10f puis relâche (pas de sur-compression ni gel en plein rebond)
+      for (const poly of ensemble.polygons) { const c = poly.centroid(); poly.intentX = -K * c.x; poly.intentY = -K * c.y; }
+      if (++colonySettle >= 20) {                // mousse formée + apaisée → grappe éveillée
+        for (const poly of ensemble.polygons) { poly.intentX = 0; poly.intentY = 0; }
+        colonyPhase = 'awake';
       }
     }
 
@@ -2076,6 +2101,7 @@ window.keyPressed = function () {
   if (key === '6') { loadScene('fronde'); return; }
   if (key === '7') { loadScene('memory'); return; }
   if (key === '8') { loadScene('call'); return; }
+  if (key === '9') { loadScene('colony'); return; }
   // ─── Réglages live des nageurs (a/f communs ; aniso/mode écrasent le contraste de scène) ───
   if (k === 's') { if (obsScene === 'fronde') { frondeF = Math.max(0, frondeF - 15); } else { obs.a = Math.max(0.02, +(obs.a - 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude − / fronde drive −
   if (k === 'd') { if (obsScene === 'fronde') { frondeF = Math.min(400, frondeF + 15); } else { obs.a = Math.min(0.40, +(obs.a + 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude + / fronde drive +
