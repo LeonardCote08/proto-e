@@ -196,6 +196,8 @@ let callGlow = { x: 4, y: -1 };    // position de la lueur (scène appel) — su
 let callFrozen = false;            // 'f' (scène appel) fige la lueur → test du rasoir : source fixe
 let colonyPhase = '';              // scène colony : '' | 'settling' (agrégation) | 'awake'
 let colonySettle = 0;              // compteur de frames de la phase settling (agrégation scène colony)
+let colonyFrozen = false;          // scène colony (touche V) : fige les corps (skip physique) en gardant le regard → juger les yeux à 60 FPS
+const GAZE_RATE = 2.0;             // vitesse du regard (1/s) — approche exponentielle drowsy, indépendante du framerate
 
 // ─── Vector helpers (inline, no class overhead) ───
 
@@ -254,6 +256,34 @@ function eyePosition(poly, s, arc, centroid, inset = EYE_INSET) {
     x: cx + (centroid.x - cx) * inset,
     y: cy + (centroid.y - cy) * inset,
   };
+}
+
+// Arclength-fraction du contour qui POINTE dans la direction `ang` depuis (cx,cy).
+// eye.s / sFace sont ancrés par ARCLENGTH ; sur un corps DÉFORMÉ, arclength ≠ angle — donc viser
+// un angle via s=ang/2π (vrai seulement pour un cercle) rate la cible et rend certaines tranches
+// angulaires inaccessibles. On rend l'arclength du vertex le mieux aligné en angle.
+function faceSAt(poly, cx, cy, ang) {
+  const n = poly.n;
+  const ux = Math.cos(ang), uy = Math.sin(ang);
+  const cum = new Array(n), seg = new Array(n);
+  let total = 0;
+  for (let i = 0; i < n; i++) { cum[i] = total; const j = (i + 1) % n; seg[i] = Math.hypot(poly.vx[j] - poly.vx[i], poly.vy[j] - poly.vy[i]); total += seg[i]; }
+  // RAY-CAST depuis le centroïde dans la direction `ang` : 1re arête croisée (t>0, s∈[0,1]).
+  // → le point de contour EXACTEMENT dans la direction du curseur ; sa position angulaire = celle du
+  // curseur → suivi angulaire UNIFORME, pas de stick (le closest-vertex quantifiait et collait).
+  let bestT = Infinity, bestArc = 0;
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    const ax = poly.vx[i], ay = poly.vy[i];
+    const dx = poly.vx[j] - ax, dy = poly.vy[j] - ay;
+    const det = dx * uy - dy * ux;
+    if (Math.abs(det) < 1e-12) continue;        // arête parallèle au rayon
+    const ex = ax - cx, ey = ay - cy;
+    const t = (dx * ey - dy * ex) / det;         // distance le long du rayon (sortant si > 0)
+    const s = (ux * ey - uy * ex) / det;         // position sur l'arête [0,1]
+    if (t > 1e-9 && s >= 0 && s <= 1 && t < bestT) { bestT = t; bestArc = cum[i] + s * seg[i]; }
+  }
+  return (total > 1e-9 && bestT < Infinity) ? bestArc / total : 0;
 }
 
 // ─── Polygon ───
@@ -1585,7 +1615,7 @@ function drawHelp() {
     { k: '6', d: 'FRONDE — drive tangentiel ; au-delà du seuil elle s\'arrache (S/D = force)' },
     { k: '7', d: 'MÉMOIRE — les corps marqués oublient leur forme, retournent au cercle' },
     { k: '8', d: 'APPEL — la créature se nage vers la lueur (= ton curseur). Désir lisible.' },
-    { k: '9', d: 'COLONIE — grappe adhérée (s\'agrège, éveillée, draggable)' },
+    { k: '9', d: 'COLONIE — grappe adhérée (draggable) ; V fige les corps → yeux vifs 60 FPS' },
     { h: 'NAGEURS (réglages live)' },
     { k: 'S  D', d: `amplitude  (${obs.a.toFixed(2)})` },
     { k: 'H  J', d: `fréquence  (${obs.f.toFixed(1)} Hz)` },
@@ -1761,8 +1791,36 @@ window.draw = function () {
       }
     }
 
-    for (let s = 0; s < CFG.substeps; s++) {
-      ensemble.step();
+    // Scène colonie — PERCEPTION par le REGARD (test trio : la vie est dans l'œil, pas le corps).
+    // TOUTES les cellules tournent leur regard vers le curseur (corps immobile, yeux qui te suivent),
+    // à vitesse drowsy, indépendante du framerate. faceSAt (ray-cast) → suivi angulaire UNIFORME même
+    // sur cellule déformée. Coût ~nul (per-frame, hors substeps). Kill-test œil : aware/vivant ou uncanny ?
+    // NB : le « réveil LOCAL » (seules les proches remarquent) viendra comme un FADE d'attention — PAS
+    // comme le poids-proximité d'avant (w = 1−d/R) qui RALENTISSAIT le regard quand le curseur s'éloignait
+    // → c'était le « stick dans un domaine angulaire » des cellules périphériques (centre épargné car curseur toujours proche).
+    if (obsScene === 'colony' && colonyPhase === 'awake') {
+      const mx = (mouseX - width / 2 - panX) / SCALE, my = (mouseY - height / 2 - panY) / SCALE;
+      const dt = Math.min(deltaTime || 16, 200) / 1000;        // temps réel → vitesse du regard indépendante du framerate
+      const slide = 1 - Math.exp(-GAZE_RATE * dt);             // approche exponentielle drowsy
+      for (const poly of ensemble.polygons) {
+        if (!poly.eyes) continue;
+        const c = poly.centroid();
+        const ang = Math.atan2(my - c.y, mx - c.x);
+        const targetS = faceSAt(poly, c.x, c.y, ang);          // arclength via ray-cast → uniforme sur cellule déformée
+        let dS = targetS - poly.sFace;
+        if (dS > 0.5) dS -= 1; if (dS < -0.5) dS += 1;
+        poly.sFace = (poly.sFace + dS * slide + 1) % 1;        // TOUTES suivent à pleine vitesse (plus de cutoff R / poids w)
+        for (const eye of poly.eyes) if (eye.sOffset !== undefined) eye.s = (poly.sFace + eye.sOffset + 1) % 1;
+      }
+    }
+
+    // Fige-pour-viewing (scène colonie, touche V) : on saute la physique (le coût des 300 substeps)
+    // mais on garde le regard vivant (updateWander + gaze, per-frame) → corps immobiles + yeux qui
+    // suivent, à 60 FPS lisse. C'est la colonie-au-repos qu'on shipperait, jugeable au bon framerate.
+    if (!(obsScene === 'colony' && colonyPhase === 'awake' && colonyFrozen)) {
+      for (let s = 0; s < CFG.substeps; s++) {
+        ensemble.step();
+      }
     }
 
     // Mode observation — accumule la traînée du centroïde (1 pt/2 frames, cap 300) → voir la dérive.
@@ -2116,6 +2174,7 @@ window.keyPressed = function () {
   }
   if (k === 't') { obsTrails = !obsTrails; if (obsTrails) for (const p of ensemble.polygons) p.trail = []; return; }
   if (k === 'f') { if (obsScene === 'call') callFrozen = !callFrozen; return; } // fige/dégèle la lueur (rasoir source-fixe)
+  if (k === 'v') { if (obsScene === 'colony') colonyFrozen = !colonyFrozen; return; } // fige les corps (garde le regard) → juger les yeux à 60 FPS
   if (k === '=' || k === '+') {
     const sx = (mouseX - width / 2 - panX) / SCALE;
     const sy = (mouseY - height / 2 - panY) / SCALE;
