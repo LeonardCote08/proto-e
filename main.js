@@ -193,6 +193,7 @@ const OBS_MODES = ['amoeboid', 'flagellar']; // cycle via M. traveling éliminé
 let frondeAnchor = { x: 0, y: 0 }; // centre du rim (ancrage) pour le drive orbital de la scène fronde
 let frondeF = 40;                  // force du drive tangentiel (réglable S/D dans la scène fronde)
 let callGlow = { x: 4, y: -1 };    // position de la lueur (scène appel) — suit le curseur
+let callFrozen = false;            // 'f' (scène appel) fige la lueur → test du rasoir : source fixe
 
 // ─── Vector helpers (inline, no class overhead) ───
 
@@ -1579,6 +1580,7 @@ function drawHelp() {
     { k: 'K  L', d: `anisotropie  (${obs.aniso})` },
     { k: 'M', d: `cycle mode de nage  (${obs.mode})` },
     { k: 'T', d: `traînées  (${obsTrails ? 'ON' : 'off'})` },
+    { k: 'F', d: `fige la lueur — scène APPEL  (${callFrozen ? 'FIGÉE' : 'suit le curseur'})` },
     { h: 'VUE' },
     { k: 'molette', d: 'zoom (ancré sur le curseur)' },
     { k: 'B', d: `vue debug / creature  (${viewMode})` },
@@ -1708,7 +1710,7 @@ window.draw = function () {
     // lueur) et oriente l'AXE de sa nage dessus (theta0). Elle se nage elle-même vers la lueur :
     // désir LISIBLE, jamais une force sur le COM (le garde-fou anti-rayon-tracteur de PolyMorph).
     if (obsScene === 'call') {
-      callGlow = { x: (mouseX - width / 2 - panX) / SCALE, y: (mouseY - height / 2 - panY) / SCALE };
+      if (!callFrozen) callGlow = { x: (mouseX - width / 2 - panX) / SCALE, y: (mouseY - height / 2 - panY) / SCALE };
       for (const poly of ensemble.polygons) {
         if (!poly._callSeeker || !poly.swim) continue;
         const c = poly.centroid();
@@ -1794,6 +1796,7 @@ window.draw = function () {
     colorMode(RGB); noStroke();
     for (let r = 6; r >= 1; r--) { fill(255, 238, 175, 16); circle(callGlow.x, callGlow.y, r * 0.55); }
     fill(255, 250, 220, 235); circle(callGlow.x, callGlow.y, 0.13);
+    if (callFrozen) { noFill(); stroke(120, 200, 255, 220); strokeWeight(2.5 / SCALE); circle(callGlow.x, callGlow.y, 0.42); } // anneau cyan = lueur FIGÉE
   }
 
   for (let p = 0; p < ensemble.polygons.length; p++) {
@@ -2086,6 +2089,7 @@ window.keyPressed = function () {
     return;
   }
   if (k === 't') { obsTrails = !obsTrails; if (obsTrails) for (const p of ensemble.polygons) p.trail = []; return; }
+  if (k === 'f') { if (obsScene === 'call') callFrozen = !callFrozen; return; } // fige/dégèle la lueur (rasoir source-fixe)
   if (k === '=' || k === '+') {
     const sx = (mouseX - width / 2 - panX) / SCALE;
     const sy = (mouseY - height / 2 - panY) / SCALE;
