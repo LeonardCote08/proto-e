@@ -209,6 +209,10 @@ let colonyPhase = '';              // scène colony : '' | 'settling' (agrégati
 let colonySettle = 0;              // compteur de frames de la phase settling (agrégation scène colony)
 let colonyFrozen = false;          // scène colony (touche V) : fige les corps (skip physique) en gardant le regard → juger les yeux à 60 FPS
 const GAZE_RATE = 2.0;             // vitesse du regard (1/s) — approche exponentielle drowsy, indépendante du framerate
+let travSwimmer = null;            // scène traverse : LE nageur (la voyageuse) — seul corps en physique sous gel (le swap)
+let travSeedR = 3.5;               // scène traverse : portée du seed du relais (wu, réglable S/D) — « à quelle distance commence-t-elle à être vue »
+                                   //   (le 1.6 de la scène 9 est calibré pour un curseur qui PLONGE : première cellule à ~0.3 wu de gap = zéro anticipation)
+const NOOP_CI = function () {};    // court-circuit de computeInteractions pendant le swap (cf. bloc substeps)
 
 // ─── Vector helpers (inline, no class overhead) ───
 
@@ -1530,10 +1534,39 @@ function spawnMarked(cx, cy, m, a, label) {
 
 function polyCircularity(p) { const per = p.perimeter(); return per * per / (4 * Math.PI * Math.abs(p.area())); }
 
+// ─── Colonie : helpers partagés scène 9 (colony) / scène traversée ───
+function spawnColonyHex(N, sp) { // disque hex rempli, cellules SÉPARÉES au spawn (leçon scène 6 : zéro fusion de verts)
+  const pts = [];
+  for (let i = -5; i <= 5; i++) for (let j = -5; j <= 5; j++) { const x = (i + j / 2) * sp, y = j * sp * 0.866; pts.push({ x, y, d: x * x + y * y }); }
+  pts.sort((a, b) => a.d - b.d);             // les N plus proches du centre → disque hex rempli
+  for (let k = 0; k < N; k++) { ensemble.spawnCircle(pts[k].x, pts[k].y, 0.5, 48); const p = ensemble.polygons[k]; p.v0Factor = 1; p.DrFactor = 1; p.khFactor = 1; }
+}
+function colonyTemperament(p) { // hétérogénéité anti-ruche (par créature) → le réveil sera INÉGAL, pas une ola
+  p.eThreshold = 0.18 + Math.random() * 0.38; // seuil de réveil (certaines résistent → cellules sautées)
+  p.eComplete = 0.5 + Math.random() * 0.5;    // arousal MAX atteint (le « milieu gradué » : certaines n'entrouvrent qu'à peine)
+  p.eEase = 1.3 + Math.random() * 2.6;        // vitesse d'éveil/rendormissement (latence échelonnée)
+}
+function spawnColonyFromFoam() { // mousse depuis le snapshot baked (colony-foam.js) → saute les ~28 s de formation.
+  // l0/A0 restent ceux du cercle de spawn — la mousse EST l'équilibre de ces paramètres :
+  // à la ré-entrée physique elle se re-tasse de ~0.1 wu max (probe-swap, stable).
+  const F = window.COLONY_FOAM;
+  for (const cell of F.cells) {
+    let cx = 0, cy = 0;
+    for (let i = 0; i < F.n; i++) { cx += cell.x[i]; cy += cell.y[i]; }
+    cx /= F.n; cy /= F.n;
+    ensemble.spawnCircle(cx, cy, 0.5, F.n);
+    const p = ensemble.polygons[ensemble.polygons.length - 1];
+    p.v0Factor = 1; p.DrFactor = 1; p.khFactor = 1;
+    for (let i = 0; i < F.n; i++) { p.vx[i] = cell.x[i]; p.vy[i] = cell.y[i]; }
+    p.arousal = 0; p.gazeWeight = 0; colonyTemperament(p); // déjà formée → directement au REPOS
+  }
+}
+
 function loadScene(name) {
   obsScene = name;
   ensemble = new Ensemble();
   drag = null; paused = false; selectedIdx = -1;
+  travSwimmer = null; colonyFrozen = false; // état traverse/colony : repart sain à chaque scène
   panX = 0; panY = 0; // recentre la vue (R recadre quand un nageur a dérivé hors champ)
   if (name === 'solo') {
     SCALE = 220;
@@ -1577,12 +1610,25 @@ function loadScene(name) {
   } else if (name === 'colony') {              // COLONIE : grappe adhérée par agrégation DOUCE (spawn séparé → traction → mousse)
     const N = 50, sp = 1.0;                    // N = taille (dial ; ~28s de formation à 50, puis V → 60 FPS) ; sp=1.0 tangent → zéro fusion au spawn
     SCALE = Math.round(110 * Math.sqrt(13 / N)); // auto-zoom pour que la grappe tienne (13→110, 50→56)
-    const pts = [];
-    for (let i = -5; i <= 5; i++) for (let j = -5; j <= 5; j++) { const x = (i + j / 2) * sp, y = j * sp * 0.866; pts.push({ x, y, d: x * x + y * y }); }
-    pts.sort((a, b) => a.d - b.d);             // les N plus proches du centre → disque hex rempli
-    for (let k = 0; k < N; k++) { ensemble.spawnCircle(pts[k].x, pts[k].y, 0.5, 48); const p = ensemble.polygons[k]; p.v0Factor = 1; p.DrFactor = 1; p.khFactor = 1; }
+    spawnColonyHex(N, sp);
     colonyPhase = 'settling'; colonySettle = 0; // agrégation douce en mousse ÉVEILLÉE (draggable)
     selectedIdx = 0;
+  } else if (name === 'traverse') {            // LA TRAVERSÉE : le nageur de l'appel × la colonie en relais.
+    // Première rencontre de deux créatures sans main humaine : elle se nage vers la colonie
+    // (lueur = centroïde de la mousse, FIXE — le rasoir source-fixe a validé) ; la colonie
+    // s'éveille en RELAIS à SON approche (seed = sa position, plus le curseur) et la suit du
+    // regard. Scope = l'APPROCHE (le bonk à l'arrivée est un artefact connu, hors champ).
+    // Colonie GELÉE par défaut : le swap (bloc substeps) fait nager le nageur seul à 60 FPS.
+    SCALE = 55;
+    if (window.COLONY_FOAM) { spawnColonyFromFoam(); colonyPhase = 'awake'; }
+    else { spawnColonyHex(50, 1.0); colonyPhase = 'settling'; colonySettle = 0; } // fallback : formation live (~28 s)
+    travSwimmer = spawnSwimmer(-8, 0, { mode: 'amoeboid', aniso: 4 });
+    travSwimmer._callSeeker = true;            // réutilise le steering + le regard-sur-la-lueur de l'appel
+    travSwimmer.gazeWeight = 1;                // attention au but : le track supprime le drift (fix 132b2b1)
+    callGlow = { x: 0, y: 0 };                 // la lueur EST la colonie — jamais le curseur ici
+    colonyFrozen = true;                       // gel par défaut — V le lève (physique pleine ~0.5 FPS, pour l'arrivée)
+    panX = Math.round(SCALE * 2);              // décale la vue : le vide de l'approche à gauche, la colonie à droite
+    selectedIdx = ensemble.polygons.length - 1;
   } else { // 'contact' — la scène historique (drag/pin/flèches)
     obsScene = 'contact';
     SCALE = 200;
@@ -1611,16 +1657,14 @@ function drawHelp() {
   const rows = [
     { h: 'SCÈNES' },
     { k: '1', d: 'solo — nageur amoeboïde seul' },
-    { k: '2', d: 'texture — heave | lisse (côte à côte)' },
-    { k: '3', d: 'MUR — iso (bloquée) | aniso (nage)' },
+    { k: '2', d: 'TRAVERSÉE — elle se nage vers la colonie, qui s\'éveille à son approche (S/D = portée)' },
     { k: '4', d: 'aniso — 1·2·4·8 (vitesse croissante)' },
     { k: '5', d: 'contact — drag / pin / flèches' },
     { k: '6', d: 'FRONDE — drive tangentiel ; au-delà du seuil elle s\'arrache (S/D = force)' },
-    { k: '7', d: 'MÉMOIRE — les corps marqués oublient leur forme, retournent au cercle' },
     { k: '8', d: 'APPEL — la créature se nage vers la lueur (= ton curseur). Désir lisible.' },
     { k: '9', d: 'COLONIE — repos ; curseur = voyageur (réveil en RELAIS) ; V fige 60 FPS ; W reset' },
     { h: 'NAGEURS (réglages live)' },
-    { k: 'S  D', d: `amplitude  (${obs.a.toFixed(2)})` },
+    { k: 'S  D', d: obsScene === 'traverse' ? `portée du seed — traversée  (${travSeedR.toFixed(2)} wu)` : `amplitude  (${obs.a.toFixed(2)})` },
     { k: 'H  J', d: `fréquence  (${obs.f.toFixed(1)} Hz)` },
     { k: 'K  L', d: `anisotropie  (${obs.aniso})` },
     { k: 'M', d: `cycle mode de nage  (${obs.mode})` },
@@ -1755,48 +1799,55 @@ window.draw = function () {
     // automatisé) puis RELÂCHE → elles ferment les gaps et déforment leurs interfaces en MOUSSE, qui
     // se stabilise à l'équilibre adhésion/répulsion (banc : ~27/48 contacts, vmax→0). Résultat : grappe
     // ÉVEILLÉE, calme et DRAGGABLE. Spawn séparé → zéro fusion de verts au spawn (leçon scène 6).
-    if (obsScene === 'colony' && colonyPhase === 'settling') {
+    if ((obsScene === 'colony' || obsScene === 'traverse') && colonyPhase === 'settling') {
       const K = colonySettle < 14 ? 10 : 0;     // traction douce puis relâche (pas de sur-compression ni gel en plein rebond)
-      for (const poly of ensemble.polygons) { const c = poly.centroid(); poly.intentX = -K * c.x; poly.intentY = -K * c.y; }
+      for (const poly of ensemble.polygons) { if (poly._isSwimmer) continue; const c = poly.centroid(); poly.intentX = -K * c.x; poly.intentY = -K * c.y; }
       if (++colonySettle >= 20) {                // mousse formée + apaisée → grappe au REPOS
         for (const poly of ensemble.polygons) {
+          if (poly._isSwimmer) continue;         // la voyageuse reste éveillée, pas une cellule
           poly.intentX = 0; poly.intentY = 0; poly.arousal = 0; poly.gazeWeight = 0;
-          // hétérogénéité anti-ruche (par créature) → le réveil sera INÉGAL, pas une ola
-          poly.eThreshold = 0.18 + Math.random() * 0.38; // seuil de réveil (certaines résistent → cellules sautées)
-          poly.eComplete = 0.5 + Math.random() * 0.5;    // arousal MAX atteint (le « milieu gradué » : certaines n'entrouvrent qu'à peine)
-          poly.eEase = 1.3 + Math.random() * 2.6;        // vitesse d'éveil/rendormissement (latence échelonnée)
+          colonyTemperament(poly);
         }
         colonyPhase = 'awake';
       }
     }
 
-    // Scène colonie — RÉVEIL EN RELAIS (anti-ruche DYNAMIQUE). Le voyageur (= le curseur) SEED les
+    // Scène colonie/traversée — RÉVEIL EN RELAIS (anti-ruche DYNAMIQUE). Le voyageur SEED les
     // cellules proches ; le réveil PROPAGE de voisine en voisine (couplage de contact faible, façon
     // Mirollo-Strogatz affaibli) ; chaque cellule a son seuil/complétude/latence → ratés, sautées,
     // chemins = PAS une ola. arousal eased (= la transition de réveil DOUCE) ; gazeWeight suit arousal
-    // (woken → le regard te trouve). À terme le SEED viendra du CHAMP (perception-à-distance) ; ici le
-    // curseur est le stand-in. Lecture à juger : relais organique, ou ola synchronisée ?
-    if (obsScene === 'colony' && colonyPhase === 'awake') {
-      const tx = (mouseX - width / 2 - panX) / SCALE, ty = (mouseY - height / 2 - panY) / SCALE;
+    // (woken → le regard te trouve). Scène 9 : voyageur = curseur (stand-in, portée 1.6 calibrée main).
+    // TRAVERSÉE : voyageur = LE NAGEUR (sa position remplace la souris ; portée travSeedR, réglable —
+    // c'est le bouton « à quelle distance commence-t-elle à être vue »). À terme le SEED viendra du
+    // CHAMP (perception-à-distance) ; ces deux-là sont les stand-ins.
+    if ((obsScene === 'colony' || obsScene === 'traverse') && colonyPhase === 'awake') {
+      let tx, ty, seedR;
+      if (obsScene === 'traverse' && travSwimmer) {
+        const c = travSwimmer.centroid(); tx = c.x; ty = c.y; seedR = travSeedR;
+      } else {
+        tx = (mouseX - width / 2 - panX) / SCALE; ty = (mouseY - height / 2 - panY) / SCALE; seedR = 1.6;
+      }
       const dtR = Math.min(deltaTime || 16, 100) / 1000;
       const cells = ensemble.polygons, cc = cells.map(p => p.centroid());
       const aSnap = cells.map(p => p.arousal || 0); // snapshot : le relais lit l'état d'AVANT → propage ~1 hop/frame
       for (let i = 0; i < cells.length; i++) {
         const p = cells[i];
-        const seed = Math.max(0, 1 - Math.hypot(cc[i].x - tx, cc[i].y - ty) / 1.6); // proximité au voyageur (l'amorce)
+        if (p._isSwimmer) continue; // la voyageuse ne se réveille pas elle-même (et ne relaie pas : exclue du scan j aussi)
+        const seed = Math.max(0, 1 - Math.hypot(cc[i].x - tx, cc[i].y - ty) / seedR); // proximité au voyageur (l'amorce)
         let relay = 0;
-        for (let j = 0; j < cells.length; j++) if (j !== i && Math.hypot(cc[i].x - cc[j].x, cc[i].y - cc[j].y) < 1.15) relay = Math.max(relay, aSnap[j] * 0.82); // voisines en contact, couplage FAIBLE
+        for (let j = 0; j < cells.length; j++) if (j !== i && !cells[j]._isSwimmer && Math.hypot(cc[i].x - cc[j].x, cc[i].y - cc[j].y) < 1.15) relay = Math.max(relay, aSnap[j] * 0.82); // voisines en contact, couplage FAIBLE
         const target = Math.max(seed, relay) > (p.eThreshold || 0.3) ? (p.eComplete || 1) : 0;
         p.arousal = (p.arousal || 0) + (target - (p.arousal || 0)) * Math.min(1, (p.eEase || 2) * dtR);
         p.gazeWeight = p.arousal; // le regard suit l'éveil
       }
     }
 
-    // Scène appel — la lueur suit le curseur ; la créature PERÇOIT le gradient (direction vers la
-    // lueur) et oriente l'AXE de sa nage dessus (theta0). Elle se nage elle-même vers la lueur :
-    // désir LISIBLE, jamais une force sur le COM (le garde-fou anti-rayon-tracteur de PolyMorph).
-    if (obsScene === 'call') {
-      if (!callFrozen) callGlow = { x: (mouseX - width / 2 - panX) / SCALE, y: (mouseY - height / 2 - panY) / SCALE };
+    // Scène appel/traversée — la créature PERÇOIT le gradient (direction vers la lueur) et oriente
+    // l'AXE de sa nage dessus (theta0). Elle se nage elle-même vers la lueur : désir LISIBLE,
+    // jamais une force sur le COM (le garde-fou anti-rayon-tracteur de PolyMorph). En traversée,
+    // la lueur est ANCRÉE au centroïde de la colonie (posée au load, jamais le curseur).
+    if (obsScene === 'call' || obsScene === 'traverse') {
+      if (obsScene === 'call' && !callFrozen) callGlow = { x: (mouseX - width / 2 - panX) / SCALE, y: (mouseY - height / 2 - panY) / SCALE };
       for (const poly of ensemble.polygons) {
         if (!poly._callSeeker || !poly.swim) continue;
         const c = poly.centroid();
@@ -1808,9 +1859,10 @@ window.draw = function () {
     // (theta, gain, force vector, sFace slide, eye s propagation)
     ensemble.updateWander();
 
-    // Scène appel — APRÈS le wander : les yeux se posent sur la LUEUR (« desire emerges in the looking »).
-    // Le regard regarde l'objet du désir, au lieu de suivre la vélocité bruitée du stroke (qui wobble).
-    if (obsScene === 'call') {
+    // Scène appel/traversée — APRÈS le wander : les yeux se posent sur la LUEUR (« desire emerges
+    // in the looking »). Le regard regarde l'objet du désir, au lieu de suivre la vélocité bruitée
+    // du stroke (qui wobble). En traversée : elle regarde la colonie pendant toute l'approche.
+    if (obsScene === 'call' || obsScene === 'traverse') {
       for (const poly of ensemble.polygons) {
         if (!poly._callSeeker || !poly.eyes) continue;
         const c = poly.centroid();
@@ -1829,11 +1881,14 @@ window.draw = function () {
     // NB : le « réveil LOCAL » (seules les proches remarquent) viendra comme un FADE d'attention — PAS
     // comme le poids-proximité d'avant (w = 1−d/R) qui RALENTISSAIT le regard quand le curseur s'éloignait
     // → c'était le « stick dans un domaine angulaire » des cellules périphériques (centre épargné car curseur toujours proche).
-    if (obsScene === 'colony' && colonyPhase === 'awake') {
-      const mx = (mouseX - width / 2 - panX) / SCALE, my = (mouseY - height / 2 - panY) / SCALE;
+    if ((obsScene === 'colony' || obsScene === 'traverse') && colonyPhase === 'awake') {
+      let mx, my; // la cible du regard : le curseur (scène 9) ou LA VOYAGEUSE (traversée — les regards se croisent)
+      if (obsScene === 'traverse' && travSwimmer) { const c = travSwimmer.centroid(); mx = c.x; my = c.y; }
+      else { mx = (mouseX - width / 2 - panX) / SCALE; my = (mouseY - height / 2 - panY) / SCALE; }
       const dt = Math.min(deltaTime || 16, 200) / 1000;        // temps réel → vitesse du regard indépendante du framerate
       for (const poly of ensemble.polygons) {
         if (!poly.eyes || poly.gazeWeight < 0.1) continue; // ne suit que les cellules ATTENTIVES (gazeWeight) — au repos, pas de tracking
+        if (poly._isSwimmer) continue;                     // la voyageuse a son propre regard (la lueur), pas elle-même
         const c = poly.centroid();
         const ang = Math.atan2(my - c.y, mx - c.x);
         const targetS = faceSAt(poly, c.x, c.y, ang);          // arclength via ray-cast → uniforme sur cellule déformée
@@ -1845,10 +1900,32 @@ window.draw = function () {
       }
     }
 
-    // Fige-pour-viewing (scène colonie, touche V) : on saute la physique (le coût des 300 substeps)
-    // mais on garde le regard vivant (updateWander + gaze, per-frame) → corps immobiles + yeux qui
-    // suivent, à 60 FPS lisse. C'est la colonie-au-repos qu'on shipperait, jugeable au bon framerate.
-    if (!(obsScene === 'colony' && colonyPhase === 'awake' && colonyFrozen)) {
+    // Fige-pour-viewing (scènes colonie/traversée, touche V) : on saute la physique (le coût des
+    // 300 substeps) mais on garde le regard vivant (updateWander + gaze, per-frame) → corps
+    // immobiles + yeux qui suivent, à 60 FPS lisse.
+    // TRAVERSÉE : LE SWAP — sous gel, seul le nageur entre en physique (ensemble.polygons = [lui]
+    // le temps des substeps). La colonie reste la géométrie gelée validée sous V, le nageur nage
+    // à plein débit (banc probe-swap : colonie BIT-IDENTIQUE, ré-entrée full stable, 60 FPS).
+    // computeInteractions est court-circuitée pendant le swap : un corps SEUL n'a pas de paire,
+    // et ses self-appels (scan 3×3 sur les quasi-voisins du contour) sont des early-outs purs —
+    // trajectoire BIT-IDENTIQUE avec/sans au régime de nage a=0.18 (banc probe-ci-equiv ; un corps
+    // PLIÉ sur lui-même la réclamerait). Valide pour l'APPROCHE : aucun contact nageur-colonie.
+    const bodiesFrozen = (obsScene === 'colony' || obsScene === 'traverse') && colonyPhase === 'awake' && colonyFrozen;
+    if (bodiesFrozen && obsScene === 'traverse' && travSwimmer) {
+      const all = ensemble.polygons, ci = ensemble.computeInteractions, drag0 = drag;
+      drag = null; // le drag stocke un INDEX : sous swap, polygons[0] = la voyageuse → un clic sur la
+                   // cellule centrale la tracterait au curseur (le rayon-tracteur interdit). Aucune
+                   // main pendant le swap ; la sélection est restaurée après.
+      ensemble.polygons = [travSwimmer];
+      ensemble.computeInteractions = NOOP_CI;
+      try {
+        for (let s = 0; s < CFG.substeps; s++) ensemble.step();
+      } finally {
+        ensemble.computeInteractions = ci;
+        ensemble.polygons = all;
+        drag = drag0;
+      }
+    } else if (!bodiesFrozen) {
       for (let s = 0; s < CFG.substeps; s++) {
         ensemble.step();
       }
@@ -2043,10 +2120,9 @@ window.draw = function () {
     `proto-e — mode observation   [scène : ${obsScene}]`,
     `FPS ${frameRate().toFixed(0)} | polys ${ensemble.polygons.length} | verts ${totalVerts} | substeps ${CFG.substeps} | t ${ensemble.t.toFixed(2)}`,
     ``,
-    `SCÈNES   [1] solo   [2] texture (heave|lisse)   [3] MUR (iso|aniso)   [6] FRONDE   [7] MÉMOIRE   [8] APPEL`,
-    `         [4] aniso 1·2·4·8   [5] contact (drag/pin/flèches)`,
+    `SCÈNES   [1] solo   [2] TRAVERSÉE   [4] aniso 1·2·4·8   [5] contact   [6] FRONDE   [8] APPEL   [9] COLONIE`,
     ``,
-    `NAGEURS  amp ${obs.a.toFixed(2)} S/D    f ${obs.f.toFixed(1)} Hz H/J    aniso ${obs.aniso} K/L    mode [M] ${obs.mode}`,
+    `NAGEURS  ${obsScene === 'traverse' ? `portée seed ${travSeedR.toFixed(2)} S/D` : `amp ${obs.a.toFixed(2)} S/D`}    f ${obs.f.toFixed(1)} Hz H/J    aniso ${obs.aniso} K/L    mode [M] ${obs.mode}`,
     `         [T] traînées ${obsTrails ? 'ON' : 'off'}    [B] vue ${viewMode}    [Espace] pause${paused ? ' ⏸' : ''}    [R] recharge    [?] aide`,
   ];
   if (swimLines.length) lines.push('', ...swimLines);
@@ -2082,6 +2158,22 @@ window.draw = function () {
       `   perception (gradient) → AXE de la nage → elle se NAGE vers la lueur.`,
       `   aucune force sur elle : pas un rayon-tracteur, du désir qui rampe.`,
       `   « carried by a momentum that dies, toward the glow »`);
+  }
+  if (obsScene === 'traverse' && travSwimmer) {
+    const c = travSwimmer.centroid();
+    let dMin = Infinity, nAwake = 0, nCells = 0;
+    for (const p of ensemble.polygons) {
+      if (p._isSwimmer) continue;
+      nCells++;
+      if ((p.arousal || 0) > 0.3) nAwake++;
+      const pc = p.centroid();
+      const d = Math.hypot(pc.x - c.x, pc.y - c.y);
+      if (d < dMin) dMin = d;
+    }
+    const gap = dMin - 1.0; // centroïde-à-centroïde − les deux rayons ≈ gap membrane-membrane
+    lines.push('', `LA TRAVERSÉE — elle se nage vers la colonie ; la colonie s'éveille à son approche.`,
+      `   gap au bord ${gap.toFixed(2)} wu   éveillées ${nAwake}/${nCells}   portée du seed ${travSeedR.toFixed(2)} wu (S/D)`,
+      `   gel ${colonyFrozen ? 'ON (le swap : elle seule en physique, 60 FPS)' : 'OFF (physique pleine — lent)'} [V]   [W] rendort la colonie   [H/J] fréquence (itérer vite, juger à 1.0)`);
   }
   if (obsScene === 'contact') lines.push('', `contact : clic-G drag · clic-D PIN · flèches intent (F=${INTENT_FORCE}) · [=] spawn`);
   if (gridStats) lines.push('', gridStats);
@@ -2154,17 +2246,15 @@ window.keyPressed = function () {
   if (k === 'r') { loadScene(obsScene); return; } // recharge la scène courante
   // ─── Scènes du mode observation ───
   if (key === '1') { loadScene('solo'); return; }
-  if (key === '2') { loadScene('texture'); return; }
-  if (key === '3') { loadScene('wall'); return; }
+  if (key === '2') { loadScene('traverse'); return; } // (texture/wall/memory débindées — scènes dispo via loadScene() en console)
   if (key === '4') { loadScene('aniso'); return; }
   if (key === '5') { loadScene('contact'); return; }
   if (key === '6') { loadScene('fronde'); return; }
-  if (key === '7') { loadScene('memory'); return; }
   if (key === '8') { loadScene('call'); return; }
   if (key === '9') { loadScene('colony'); return; }
   // ─── Réglages live des nageurs (a/f communs ; aniso/mode écrasent le contraste de scène) ───
-  if (k === 's') { if (obsScene === 'fronde') { frondeF = Math.max(0, frondeF - 15); } else { obs.a = Math.max(0.02, +(obs.a - 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude − / fronde drive −
-  if (k === 'd') { if (obsScene === 'fronde') { frondeF = Math.min(400, frondeF + 15); } else { obs.a = Math.min(0.40, +(obs.a + 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude + / fronde drive +
+  if (k === 's') { if (obsScene === 'fronde') { frondeF = Math.max(0, frondeF - 15); } else if (obsScene === 'traverse') { travSeedR = Math.max(1.0, +(travSeedR - 0.25).toFixed(2)); } else { obs.a = Math.max(0.02, +(obs.a - 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude − / fronde drive − / traverse portée −
+  if (k === 'd') { if (obsScene === 'fronde') { frondeF = Math.min(400, frondeF + 15); } else if (obsScene === 'traverse') { travSeedR = Math.min(8.0, +(travSeedR + 0.25).toFixed(2)); } else { obs.a = Math.min(0.40, +(obs.a + 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude + / fronde drive + / traverse portée +
   if (k === 'h') { obs.f = Math.max(0.1, +(obs.f - 0.1).toFixed(1)); applyObsAF(); return; }   // fréquence −
   if (k === 'j') { obs.f = Math.min(2.0, +(obs.f + 0.1).toFixed(1)); applyObsAF(); return; }   // fréquence +
   if (k === 'k') { obs.aniso = Math.max(1, obs.aniso / 2); for (const p of ensemble.polygons) if (p.swim) p.swim.aniso = obs.aniso; return; }  // anisotropie −
@@ -2176,9 +2266,10 @@ window.keyPressed = function () {
   }
   if (k === 't') { obsTrails = !obsTrails; if (obsTrails) for (const p of ensemble.polygons) p.trail = []; return; }
   if (k === 'f') { if (obsScene === 'call') callFrozen = !callFrozen; return; } // fige/dégèle la lueur (rasoir source-fixe)
-  if (k === 'v') { if (obsScene === 'colony') colonyFrozen = !colonyFrozen; return; } // fige les corps (garde le regard) → juger les yeux à 60 FPS
-  if (k === 'w') { if (obsScene === 'colony' && colonyPhase === 'awake') for (const p of ensemble.polygons) { p.arousal = 0; p.gazeWeight = 0; } return; } // reset au REPOS (le voyageur = curseur réveille en RELAIS)
+  if (k === 'v') { if (obsScene === 'colony' || obsScene === 'traverse') colonyFrozen = !colonyFrozen; return; } // fige les corps (garde le regard) → juger les yeux à 60 FPS (traverse : OFF = physique pleine ~0.5 FPS)
+  if (k === 'w') { if ((obsScene === 'colony' || obsScene === 'traverse') && colonyPhase === 'awake') for (const p of ensemble.polygons) { if (!p._isSwimmer) { p.arousal = 0; p.gazeWeight = 0; } } return; } // reset la colonie au REPOS (traverse : rejoue le réveil sans relancer l'approche)
   if (k === '=' || k === '+') {
+    if (obsScene === 'traverse') return; // un spawn hors physique (gel) serait un corps mort, arousal=1 → réveil fantôme du relais
     const sx = (mouseX - width / 2 - panX) / SCALE;
     const sy = (mouseY - height / 2 - panY) / SCALE;
     ensemble.spawnCircle(sx, sy, 0.5, 48);
