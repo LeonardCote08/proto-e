@@ -125,6 +125,17 @@ const SLIDE_DELAY         = 60;    // frames pour s_face rattraper le velocity h
                                    // on n'a pas de gaze targets en 3a.
 const WANDER_VEL_THRESHOLD = 0.05; // |vel| sous lequel l'attraction velocity-→-sFace est OFF
 const SFACE_DRIFT_RATE_CALM = 0.005; // drift Perlin de sFace par frame max QUAND CALME.
+
+// ─── Point-œil PARAMÉTRIQUE : presets REPOS ↔ ÉVEILLÉ, interpolés par `arousal` (0→1). ───
+// À l'échelle du point (quelques px) seule la DYNAMIQUE du point porte : présence/luminance (le
+// blink/sommeil = fade de vis, PAS une paupière sous-pixel), micro-jitter (plancher vivant), drift/track.
+// Valeurs = points de départ, à régler à l'œil.
+const EYE_REST  = { vis: 0.62, lum: 0.5, drift: 0.0, jitter: 0.5, blinkDur: 1.05, blinkGap: 2.6 }; // dim + longues fermetures lourdes + quasi-immobile (PAS de balayage)
+const EYE_ALERT = { vis: 1.0,  lum: 1.0, drift: 1.0, jitter: 1.0, blinkDur: 0.22, blinkGap: 4.5 }; // plein + blink crisp + balayage
+function eyePreset(a) {
+  const l = (k) => EYE_REST[k] + (EYE_ALERT[k] - EYE_REST[k]) * a;
+  return { vis: l('vis'), lum: l('lum'), drift: l('drift'), jitter: l('jitter'), blinkDur: l('blinkDur'), blinkGap: l('blinkGap') };
+}
                                      // Scale linéairement vers 0 quand gain→1 (alert).
                                      // Logique : créature calme = drift erre/balaie le contour;
                                      // créature alerte = attraction velocity domine, drift suppressed.
@@ -393,9 +404,12 @@ class Ensemble {
     poly.sFace = sFace; // stocké pour calculer l'axe de blink à chaque frame
     const startOffset = -(eyeCount - 1) * INTER_EYE / 2;
 
-    poly.blinkTimer = 180 + Math.floor(Math.random() * 300);
-    poly.blinkProgress = 0;
-    poly.isBlinking = false;
+    // État du point-œil PARAMÉTRIQUE (machine arousal/gazeWeight ; cf. EYE_REST/EYE_ALERT).
+    poly.arousal = 1;             // 0 = sommeil, 1 = éveil (le cadran ; la scène colony le met à 0)
+    poly.gazeWeight = 0;          // 0 = idle, 1 = fixe une cible (l'attention — ORTHOGONAL à arousal)
+    poly.blinkT = Math.random() * 4; // s avant le prochain blink (phase désync par créature)
+    poly.blinkP = -1;             // <0 = pas en blink ; 0..1 = excursion de vis
+    poly._eyeVis = 1; poly._eyeLum = 1;
 
     poly.eyes = [];
     for (let i = 0; i < eyeCount; i++) {
@@ -403,7 +417,6 @@ class Ensemble {
       poly.eyes.push({
         s: (sFace + offset + 1) % 1,
         sOffset: offset, // position relative à sFace ; eye.s = (sFace + sOffset) % 1
-        blinkOffset: (Math.random() - 0.5) * 0.06, // ±0.03 progress jitter
       });
     }
 
@@ -875,41 +888,30 @@ class Ensemble {
         poly.wanderForceY = 0;
       }
 
-      // Compute attention level (0 = calme, 1 = alerte) — partagé par 7a (attraction)
-      // et 7b (drift). En Step 3a, c'est ce qui découple les eyes de la velocity quand
-      // la créature est calme : alerte = attraction domine ; calme = drift erre.
-      const tAttn = (poly.wanderGain - WANDER_GAIN_FLOOR) / (1 - WANDER_GAIN_FLOOR);
-      const tClamp = Math.max(0, Math.min(1, tAttn));
-
-      // (7a) sFace attraction vers velocity heading — seulement quand velocity meaningful.
-      // Delay CONSTANT (par opposition à main: attraction au default salience est constante).
-      // Le découplage régime calme/alerte se fait via (7b) drift weight, pas via attraction speed.
+      // ─── Point-œil PARAMÉTRIQUE : `arousal` pilote vis/lum/drift/jitter/blink ; `gazeWeight` = attention (orthogonal, géré ailleurs). ───
+      const ar = poly.arousal !== undefined ? poly.arousal : 1;
+      const ep = eyePreset(ar);
+      const dtE = (typeof deltaTime !== 'undefined' ? deltaTime : 16.7) / 1000;
+      const fc = (typeof frameCount !== 'undefined' ? frameCount : 0);
+      // (a) attraction vélocité (heading) — GATÉE par arousal : pas d'attraction au repos
       if (velMag > WANDER_VEL_THRESHOLD) {
-        const targetHeading = Math.atan2(velY, velX);
-        const targetS = ((targetHeading / (Math.PI * 2)) + 1) % 1;
-        let dS = targetS - poly.sFace;
-        if (dS > 0.5) dS -= 1;
-        if (dS < -0.5) dS += 1;
-        poly.sFace = (poly.sFace + dS / SLIDE_DELAY + 1) % 1;
+        const targetS = ((Math.atan2(velY, velX) / (Math.PI * 2)) + 1) % 1;
+        let dS = targetS - poly.sFace; if (dS > 0.5) dS -= 1; if (dS < -0.5) dS += 1;
+        poly.sFace = (poly.sFace + dS / SLIDE_DELAY * ar + 1) % 1;
       }
-
-      // (7b) Drift Perlin sur sFace — pondéré par (1 - tClamp).
-      // Au calme (tClamp=0) : drift max → eyes balaient le contour ("la créature scrute").
-      // À l'alerte (tClamp=1) : drift nul → attraction velocity domine seule ("focus").
-      // C'est ce qui découple les eyes de la velocity en l'absence de multi-source attraction.
-      const driftWeight = 1 - tClamp;
-      const noiseT = (typeof frameCount !== 'undefined' ? frameCount : 0) * 0.012 + poly.driftSeed;
-      const driftSignal = (noise(noiseT) - 0.5) * 2; // [-1, 1]
-      poly.sFace = (poly.sFace + driftSignal * SFACE_DRIFT_RATE_CALM * driftWeight + 1) % 1;
-
-      // (8) Propage sFace dans les eyes (eye.s = sFace + sOffset)
-      if (poly.eyes) {
-        for (const eye of poly.eyes) {
-          if (eye.sOffset !== undefined) {
-            eye.s = (poly.sFace + eye.sOffset + 1) % 1;
-          }
-        }
-      }
+      // (b) drift-BALAYAGE (le « scrute » ÉVEILLÉ) — gaté par arousal → ZÉRO au repos (Web : le balayage est l'éveil, pas le sommeil)
+      poly.sFace = (poly.sFace + (noise(fc * 0.012 + poly.driftSeed) - 0.5) * SFACE_DRIFT_RATE_CALM * ep.drift + 1) % 1;
+      // (c) micro-jitter PLANCHER — toujours présent (un point parfaitement immobile lit mort)
+      poly.sFace = (poly.sFace + (noise(fc * 0.09 + poly.driftSeed + 13.7) - 0.5) * 0.02 * ep.jitter + 1) % 1;
+      // (d) blink = excursion de vis, TIME-BASED, asymétrique (close-RAPIDE / open-LENT), intervalle désync par créature
+      if (poly.blinkP < 0) { poly.blinkT -= dtE; if (poly.blinkT <= 0) poly.blinkP = 0; }
+      else { poly.blinkP += dtE / ep.blinkDur; if (poly.blinkP >= 1) { poly.blinkP = -1; poly.blinkT = ep.blinkGap * (0.6 + Math.random() * 0.8); } }
+      let exc = 0;
+      if (poly.blinkP >= 0) { const bp = poly.blinkP; if (bp < 0.35) { const t = bp / 0.35; exc = t * t; } else { const t = (bp - 0.35) / 0.65; exc = 1 - t * (2 - t); } }
+      poly._eyeVis = ep.vis * (1 - exc);   // présence : baseline(arousal) − excursion blink ; au repos l'excursion DEVIENT les longues fermetures
+      poly._eyeLum = ep.lum;
+      // propage sFace → eye.s (les 2 points dérivent d'UN vecteur → bougent ensemble)
+      if (poly.eyes) for (const eye of poly.eyes) if (eye.sOffset !== undefined) eye.s = (poly.sFace + eye.sOffset + 1) % 1;
 
       // (8b) Étape 3b — modulation l0 pour les edges adjacents aux verts en contact.
       // Pour chaque edge i (de vert i à vert i+1) : si i OU i+1 est en contact, target
@@ -1615,7 +1617,7 @@ function drawHelp() {
     { k: '6', d: 'FRONDE — drive tangentiel ; au-delà du seuil elle s\'arrache (S/D = force)' },
     { k: '7', d: 'MÉMOIRE — les corps marqués oublient leur forme, retournent au cercle' },
     { k: '8', d: 'APPEL — la créature se nage vers la lueur (= ton curseur). Désir lisible.' },
-    { k: '9', d: 'COLONIE — grappe adhérée (draggable) ; V fige les corps → yeux vifs 60 FPS' },
+    { k: '9', d: 'COLONIE — grappe adhérée ; V fige (60 FPS) ; W bascule REPOS↔éveil (yeux)' },
     { h: 'NAGEURS (réglages live)' },
     { k: 'S  D', d: `amplitude  (${obs.a.toFixed(2)})` },
     { k: 'H  J', d: `fréquence  (${obs.f.toFixed(1)} Hz)` },
@@ -1755,8 +1757,8 @@ window.draw = function () {
     if (obsScene === 'colony' && colonyPhase === 'settling') {
       const K = colonySettle < 10 ? 10 : 0;     // traction douce 10f puis relâche (pas de sur-compression ni gel en plein rebond)
       for (const poly of ensemble.polygons) { const c = poly.centroid(); poly.intentX = -K * c.x; poly.intentY = -K * c.y; }
-      if (++colonySettle >= 20) {                // mousse formée + apaisée → grappe éveillée
-        for (const poly of ensemble.polygons) { poly.intentX = 0; poly.intentY = 0; }
+      if (++colonySettle >= 20) {                // mousse formée + apaisée → grappe au REPOS (le socle : lit-elle endormie-vivante ?)
+        for (const poly of ensemble.polygons) { poly.intentX = 0; poly.intentY = 0; poly.arousal = 0; poly.gazeWeight = 0; }
         colonyPhase = 'awake';
       }
     }
@@ -1803,7 +1805,7 @@ window.draw = function () {
       const dt = Math.min(deltaTime || 16, 200) / 1000;        // temps réel → vitesse du regard indépendante du framerate
       const slide = 1 - Math.exp(-GAZE_RATE * dt);             // approche exponentielle drowsy
       for (const poly of ensemble.polygons) {
-        if (!poly.eyes) continue;
+        if (!poly.eyes || poly.gazeWeight < 0.1) continue; // ne suit que les cellules ATTENTIVES (gazeWeight) — au repos, pas de tracking
         const c = poly.centroid();
         const ang = Math.atan2(my - c.y, mx - c.x);
         const targetS = faceSAt(poly, c.x, c.y, ang);          // arclength via ray-cast → uniforme sur cellule déformée
@@ -1940,52 +1942,23 @@ window.draw = function () {
       // Le slit fermé s'aligne sur la tangente locale du contour, et les deux
       // yeux clignent dans la même direction (l'axe vient de la créature, pas
       // de l'œil individuel).
-      const faceContour = eyePosition(poly, poly.sFace, arc, cen, 0);
-      const faceAngle = Math.atan2(faceContour.y - cen.y, faceContour.x - cen.x);
-
-      // Avance le blink state au NIVEAU CRÉATURE (sync vertébré-like)
-      if (poly.isBlinking) {
-        poly.blinkProgress += 0.08;
-        if (poly.blinkProgress >= 1.1) { // buffer pour absorber le jitter par œil
-          poly.isBlinking = false;
-          poly.blinkProgress = 0;
-          poly.blinkTimer = 180 + Math.floor(Math.random() * 300);
-        }
-      } else {
-        poly.blinkTimer--;
-        if (poly.blinkTimer <= 0) poly.isBlinking = true;
-      }
+      const vis = poly._eyeVis !== undefined ? poly._eyeVis : 1;
+      const lum = poly._eyeLum !== undefined ? poly._eyeLum : 1;
 
       for (const eye of poly.eyes) {
-        // Progress local = creature progress + jitter de cet œil
-        let bf = 0;
-        if (poly.isBlinking) {
-          const localP = Math.max(0, Math.min(1, poly.blinkProgress + eye.blinkOffset));
-          if (localP < 0.35) {
-            const t = localP / 0.35;
-            bf = t * t;                      // fast close
-          } else {
-            const t = (localP - 0.35) / 0.65;
-            bf = 1 - t * (2 - t);            // slow open
-          }
-        }
-
         const pos = eyePosition(poly, eye.s, arc, cen);
-
         colorMode(RGB);
         if (viewMode === 'creature') {
-          const closeAmount = Math.max(0.05, 1 - bf * 0.95);
-          noStroke();
-          fill(220, 240, 255, 235); // cool white (cf. main:Creature.js l.8025)
-          // Rotate par faceAngle puis squish sur l'axe radial (local x après rotation).
-          // Le slit fermé reste aligné sur la tangente du contour à la face.
-          push();
-          translate(pos.x, pos.y);
-          rotate(faceAngle);
-          ellipse(0, 0, EYE_DIAMETER * closeAmount, EYE_DIAMETER);
-          pop();
+          // Point-œil : blink/sommeil = FADE de présence (vis·lum), pas un squish de paupière
+          // (sous-pixel à cette échelle → scintillement, mode d'échec #5). Étincelle froide haut-contraste ;
+          // taille ∝ vis (le point se rétrécit ET s'éteint en se fermant).
+          const a = 235 * vis * lum;
+          if (a > 3) {
+            noStroke();
+            fill(220, 240, 255, a);
+            circle(pos.x, pos.y, EYE_DIAMETER * (0.45 + 0.55 * vis));
+          }
         } else {
-          // debug : petit point jaune-blanc, distinct des vert dots colorés
           noStroke();
           fill(255, 240, 150, 220);
           circle(pos.x, pos.y, 5 / SCALE);
@@ -2175,6 +2148,7 @@ window.keyPressed = function () {
   if (k === 't') { obsTrails = !obsTrails; if (obsTrails) for (const p of ensemble.polygons) p.trail = []; return; }
   if (k === 'f') { if (obsScene === 'call') callFrozen = !callFrozen; return; } // fige/dégèle la lueur (rasoir source-fixe)
   if (k === 'v') { if (obsScene === 'colony') colonyFrozen = !colonyFrozen; return; } // fige les corps (garde le regard) → juger les yeux à 60 FPS
+  if (k === 'w') { if (obsScene === 'colony' && colonyPhase === 'awake') { const wake = !(ensemble.polygons[0] && ensemble.polygons[0].arousal > 0.5); for (const p of ensemble.polygons) { p.arousal = wake ? 1 : 0; p.gazeWeight = wake ? 1 : 0; } } return; } // bascule REPOS ↔ ÉVEILLÉ-attentif (socle / aperçu réveil)
   if (k === '=' || k === '+') {
     const sx = (mouseX - width / 2 - panX) / SCALE;
     const sy = (mouseY - height / 2 - panY) / SCALE;
