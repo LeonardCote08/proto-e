@@ -900,9 +900,10 @@ class Ensemble {
         poly.sFace = (poly.sFace + dS / SLIDE_DELAY * ar + 1) % 1;
       }
       // (b) drift-BALAYAGE (le « scrute » ÉVEILLÉ) — gaté par arousal → ZÉRO au repos (Web : le balayage est l'éveil, pas le sommeil)
-      poly.sFace = (poly.sFace + (noise(fc * 0.012 + poly.driftSeed) - 0.5) * SFACE_DRIFT_RATE_CALM * ep.drift + 1) % 1;
+      const gw = poly.gazeWeight || 0; // l'ATTENTION supprime le balayage + réduit le jitter (un œil qui FIXE ne scrute pas → pas de wobble qui combat le tracking)
+      poly.sFace = (poly.sFace + (noise(fc * 0.012 + poly.driftSeed) - 0.5) * SFACE_DRIFT_RATE_CALM * ep.drift * (1 - gw) + 1) % 1;
       // (c) micro-jitter PLANCHER — toujours présent (un point parfaitement immobile lit mort)
-      poly.sFace = (poly.sFace + (noise(fc * 0.09 + poly.driftSeed + 13.7) - 0.5) * 0.02 * ep.jitter + 1) % 1;
+      poly.sFace = (poly.sFace + (noise(fc * 0.09 + poly.driftSeed + 13.7) - 0.5) * 0.02 * ep.jitter * (1 - 0.7 * gw) + 1) % 1;
       // (d) blink = excursion de vis, TIME-BASED, asymétrique (close-RAPIDE / open-LENT), intervalle désync par créature
       if (poly.blinkP < 0) { poly.blinkT -= dtE; if (poly.blinkT <= 0) poly.blinkP = 0; }
       else { poly.blinkP += dtE / ep.blinkDur; if (poly.blinkP >= 1) { poly.blinkP = -1; poly.blinkT = ep.blinkGap * (0.6 + Math.random() * 0.8); } }
@@ -1573,11 +1574,11 @@ function loadScene(name) {
     callGlow = { x: 4, y: -1 };
     selectedIdx = 0;
     // perception → AXE de nage (jamais une force) : du désir lisible, pas un rayon-tracteur
-  } else if (name === 'colony') {              // COLONIE : grappe adhérée par agrégation DOUCE (spawn séparé → traction → mousse), ÉVEILLÉE & draggable
-    SCALE = 130;
-    const N = 13, sp = 1.1;                    // hex REMPLI mais SÉPARÉ (gaps → zéro région partagée → pas de fusion de verts ; cf. leçon scène 6)
+  } else if (name === 'colony') {              // COLONIE : grappe adhérée par agrégation DOUCE (spawn séparé → traction → mousse)
+    const N = 50, sp = 1.0;                    // N = taille (dial ; ~28s de formation à 50, puis V → 60 FPS) ; sp=1.0 tangent → zéro fusion au spawn
+    SCALE = Math.round(110 * Math.sqrt(13 / N)); // auto-zoom pour que la grappe tienne (13→110, 50→56)
     const pts = [];
-    for (let i = -3; i <= 3; i++) for (let j = -3; j <= 3; j++) { const x = (i + j / 2) * sp, y = j * sp * 0.866; pts.push({ x, y, d: x * x + y * y }); }
+    for (let i = -5; i <= 5; i++) for (let j = -5; j <= 5; j++) { const x = (i + j / 2) * sp, y = j * sp * 0.866; pts.push({ x, y, d: x * x + y * y }); }
     pts.sort((a, b) => a.d - b.d);             // les N plus proches du centre → disque hex rempli
     for (let k = 0; k < N; k++) { ensemble.spawnCircle(pts[k].x, pts[k].y, 0.5, 48); const p = ensemble.polygons[k]; p.v0Factor = 1; p.DrFactor = 1; p.khFactor = 1; }
     colonyPhase = 'settling'; colonySettle = 0; // agrégation douce en mousse ÉVEILLÉE (draggable)
@@ -1617,7 +1618,7 @@ function drawHelp() {
     { k: '6', d: 'FRONDE — drive tangentiel ; au-delà du seuil elle s\'arrache (S/D = force)' },
     { k: '7', d: 'MÉMOIRE — les corps marqués oublient leur forme, retournent au cercle' },
     { k: '8', d: 'APPEL — la créature se nage vers la lueur (= ton curseur). Désir lisible.' },
-    { k: '9', d: 'COLONIE — grappe adhérée ; V fige (60 FPS) ; W bascule REPOS↔éveil (yeux)' },
+    { k: '9', d: 'COLONIE — repos ; curseur = voyageur (réveil en RELAIS) ; V fige 60 FPS ; W reset' },
     { h: 'NAGEURS (réglages live)' },
     { k: 'S  D', d: `amplitude  (${obs.a.toFixed(2)})` },
     { k: 'H  J', d: `fréquence  (${obs.f.toFixed(1)} Hz)` },
@@ -1755,11 +1756,39 @@ window.draw = function () {
     // se stabilise à l'équilibre adhésion/répulsion (banc : ~27/48 contacts, vmax→0). Résultat : grappe
     // ÉVEILLÉE, calme et DRAGGABLE. Spawn séparé → zéro fusion de verts au spawn (leçon scène 6).
     if (obsScene === 'colony' && colonyPhase === 'settling') {
-      const K = colonySettle < 10 ? 10 : 0;     // traction douce 10f puis relâche (pas de sur-compression ni gel en plein rebond)
+      const K = colonySettle < 14 ? 10 : 0;     // traction douce puis relâche (pas de sur-compression ni gel en plein rebond)
       for (const poly of ensemble.polygons) { const c = poly.centroid(); poly.intentX = -K * c.x; poly.intentY = -K * c.y; }
-      if (++colonySettle >= 20) {                // mousse formée + apaisée → grappe au REPOS (le socle : lit-elle endormie-vivante ?)
-        for (const poly of ensemble.polygons) { poly.intentX = 0; poly.intentY = 0; poly.arousal = 0; poly.gazeWeight = 0; }
+      if (++colonySettle >= 20) {                // mousse formée + apaisée → grappe au REPOS
+        for (const poly of ensemble.polygons) {
+          poly.intentX = 0; poly.intentY = 0; poly.arousal = 0; poly.gazeWeight = 0;
+          // hétérogénéité anti-ruche (par créature) → le réveil sera INÉGAL, pas une ola
+          poly.eThreshold = 0.18 + Math.random() * 0.38; // seuil de réveil (certaines résistent → cellules sautées)
+          poly.eComplete = 0.5 + Math.random() * 0.5;    // arousal MAX atteint (le « milieu gradué » : certaines n'entrouvrent qu'à peine)
+          poly.eEase = 1.3 + Math.random() * 2.6;        // vitesse d'éveil/rendormissement (latence échelonnée)
+        }
         colonyPhase = 'awake';
+      }
+    }
+
+    // Scène colonie — RÉVEIL EN RELAIS (anti-ruche DYNAMIQUE). Le voyageur (= le curseur) SEED les
+    // cellules proches ; le réveil PROPAGE de voisine en voisine (couplage de contact faible, façon
+    // Mirollo-Strogatz affaibli) ; chaque cellule a son seuil/complétude/latence → ratés, sautées,
+    // chemins = PAS une ola. arousal eased (= la transition de réveil DOUCE) ; gazeWeight suit arousal
+    // (woken → le regard te trouve). À terme le SEED viendra du CHAMP (perception-à-distance) ; ici le
+    // curseur est le stand-in. Lecture à juger : relais organique, ou ola synchronisée ?
+    if (obsScene === 'colony' && colonyPhase === 'awake') {
+      const tx = (mouseX - width / 2 - panX) / SCALE, ty = (mouseY - height / 2 - panY) / SCALE;
+      const dtR = Math.min(deltaTime || 16, 100) / 1000;
+      const cells = ensemble.polygons, cc = cells.map(p => p.centroid());
+      const aSnap = cells.map(p => p.arousal || 0); // snapshot : le relais lit l'état d'AVANT → propage ~1 hop/frame
+      for (let i = 0; i < cells.length; i++) {
+        const p = cells[i];
+        const seed = Math.max(0, 1 - Math.hypot(cc[i].x - tx, cc[i].y - ty) / 1.6); // proximité au voyageur (l'amorce)
+        let relay = 0;
+        for (let j = 0; j < cells.length; j++) if (j !== i && Math.hypot(cc[i].x - cc[j].x, cc[i].y - cc[j].y) < 1.15) relay = Math.max(relay, aSnap[j] * 0.82); // voisines en contact, couplage FAIBLE
+        const target = Math.max(seed, relay) > (p.eThreshold || 0.3) ? (p.eComplete || 1) : 0;
+        p.arousal = (p.arousal || 0) + (target - (p.arousal || 0)) * Math.min(1, (p.eEase || 2) * dtR);
+        p.gazeWeight = p.arousal; // le regard suit l'éveil
       }
     }
 
@@ -1803,7 +1832,6 @@ window.draw = function () {
     if (obsScene === 'colony' && colonyPhase === 'awake') {
       const mx = (mouseX - width / 2 - panX) / SCALE, my = (mouseY - height / 2 - panY) / SCALE;
       const dt = Math.min(deltaTime || 16, 200) / 1000;        // temps réel → vitesse du regard indépendante du framerate
-      const slide = 1 - Math.exp(-GAZE_RATE * dt);             // approche exponentielle drowsy
       for (const poly of ensemble.polygons) {
         if (!poly.eyes || poly.gazeWeight < 0.1) continue; // ne suit que les cellules ATTENTIVES (gazeWeight) — au repos, pas de tracking
         const c = poly.centroid();
@@ -1811,7 +1839,8 @@ window.draw = function () {
         const targetS = faceSAt(poly, c.x, c.y, ang);          // arclength via ray-cast → uniforme sur cellule déformée
         let dS = targetS - poly.sFace;
         if (dS > 0.5) dS -= 1; if (dS < -0.5) dS += 1;
-        poly.sFace = (poly.sFace + dS * slide + 1) % 1;        // TOUTES suivent à pleine vitesse (plus de cutoff R / poids w)
+        const slide = 1 - Math.exp(-GAZE_RATE * (1 + 2 * poly.gazeWeight) * dt); // slide plus VIF quand attentif (gazeWeight haut → track serré, pas drowsy)
+        poly.sFace = (poly.sFace + dS * slide + 1) % 1;
         for (const eye of poly.eyes) if (eye.sOffset !== undefined) eye.s = (poly.sFace + eye.sOffset + 1) % 1;
       }
     }
@@ -2148,7 +2177,7 @@ window.keyPressed = function () {
   if (k === 't') { obsTrails = !obsTrails; if (obsTrails) for (const p of ensemble.polygons) p.trail = []; return; }
   if (k === 'f') { if (obsScene === 'call') callFrozen = !callFrozen; return; } // fige/dégèle la lueur (rasoir source-fixe)
   if (k === 'v') { if (obsScene === 'colony') colonyFrozen = !colonyFrozen; return; } // fige les corps (garde le regard) → juger les yeux à 60 FPS
-  if (k === 'w') { if (obsScene === 'colony' && colonyPhase === 'awake') { const wake = !(ensemble.polygons[0] && ensemble.polygons[0].arousal > 0.5); for (const p of ensemble.polygons) { p.arousal = wake ? 1 : 0; p.gazeWeight = wake ? 1 : 0; } } return; } // bascule REPOS ↔ ÉVEILLÉ-attentif (socle / aperçu réveil)
+  if (k === 'w') { if (obsScene === 'colony' && colonyPhase === 'awake') for (const p of ensemble.polygons) { p.arousal = 0; p.gazeWeight = 0; } return; } // reset au REPOS (le voyageur = curseur réveille en RELAIS)
   if (k === '=' || k === '+') {
     const sx = (mouseX - width / 2 - panX) / SCALE;
     const sy = (mouseY - height / 2 - panY) / SCALE;
