@@ -130,12 +130,61 @@ const SFACE_DRIFT_RATE_CALM = 0.005; // drift Perlin de sFace par frame max QUAN
 // À l'échelle du point (quelques px) seule la DYNAMIQUE du point porte : présence/luminance (le
 // blink/sommeil = fade de vis, PAS une paupière sous-pixel), micro-jitter (plancher vivant), drift/track.
 // Valeurs = points de départ, à régler à l'œil.
-const EYE_REST  = { vis: 0.62, lum: 0.5, drift: 0.0, jitter: 0.5, blinkDur: 1.05, blinkGap: 2.6 }; // dim + longues fermetures lourdes + quasi-immobile (PAS de balayage)
-const EYE_ALERT = { vis: 1.0,  lum: 1.0, drift: 1.0, jitter: 1.0, blinkDur: 0.22, blinkGap: 4.5 }; // plein + blink crisp + balayage
+const EYE_REST  = { vis: 0.62, lum: 0.5, drift: 0.0, jitter: 0.5, blinkDur: 1.3, blinkGap: 9 };  // dim + fermetures RARES et lourdes + quasi-immobile. gap 2.6→9 (06-11) :
+                                                                                                  // le repos doit transitionner MOINS que l'éveil (grammaire duty-cycle), sinon
+                                                                                                  // la colonie dézoomée lit « éveillée-calme » (1:20)
+const EYE_ALERT = { vis: 1.0,  lum: 1.0, drift: 1.0, jitter: 1.0, blinkDur: 0.22, blinkGap: 4.5 }; // plein + blink crisp + balayage — désormais PLUS actif que le repos (~2× les transitions)
 function eyePreset(a) {
   const l = (k) => EYE_REST[k] + (EYE_ALERT[k] - EYE_REST[k]) * a;
   return { vis: l('vis'), lum: l('lum'), drift: l('drift'), jitter: l('jitter'), blinkDur: l('blinkDur'), blinkGap: l('blinkGap') };
 }
+
+// ─── Le point-œil au repos : DEUX GRAMMAIRES en jugement (06-10 → 06-11, non tranché) ───
+// Loi 'alpha' (l'originale, le FANTÔME) : lum dans l'alpha → la présence elle-même respire.
+//   06-10 (côte-à-côte) : « fantomatique/malade ». 06-11 (en isolation) : « lit somnolente » —
+//   le côte-à-côte amplifiait ; l'œuvre est vue seule. MAIS son défaut objectif demeure :
+//   somnolente de PRÈS, morte de LOIN (1.3 px à 29 % < seuil périphérique à z55).
+// Loi 'color' (la BRAISE) : alpha ← vis seul (ouvert = opaque), lum ← COULEUR (braise→étincelle).
+//   Endormie-vivante à toute distance, moins spectrale de près. Réveil = embrasement (vs
+//   apparition ex nihilo pour le fantôme — plus dramatique).
+// CHOIX LÉONARD 06-11 → loi 'hybrid' (DÉFAUT) : les deux grammaires, une par état.
+//   Dormante = FANTÔME α73 (la transparence respire) ; éveillée = BRAISE .40 OPAQUE (point
+//   solide gris-bleu, pas l'étincelle pleine — moins étoilé à 50). Crossfade des deux rendus
+//   par `arousal` : le réveil = une SOLIDIFICATION (le scintillement diffus se condense).
+// (Écartés : braise .70 / α170 « trop étoilés-dépassés » ; blink→vide ne fonctionne pas visuellement.)
+const EYE_EMBER = [90, 95, 105];   // braise : éteint mais solide
+const EYE_SPARK = [220, 240, 255]; // étincelle froide : la couleur du fantôme (et l'ancien éveil)
+const EYE_VARIANTS = [
+  { name: 'HYBRIDE : dort fantôme α73 → veille braise .40', law: 'hybrid', restVis: 0.62, restLum: 0.50, wakeLum: 0.40 },
+  { name: 'braise .55 opaque',                law: 'color', restVis: 1.0,  restLum: 0.55 },
+  { name: 'FANTÔME α73 (loi d\'origine)',     law: 'alpha', restVis: 0.62, restLum: 0.50 },
+  { name: 'fantôme α110 (somnolente calibrée)', law: 'alpha', restVis: 0.62, restLum: 0.75 },
+  { name: 'braise .40 opaque',                law: 'color', restVis: 1.0,  restLum: 0.40 },
+  { name: 'braise .55 + plancher 1.5px',      law: 'color', restVis: 1.0,  restLum: 0.55, floorPx: 1.5 },
+];
+let eyeVariant = 0;
+function applyEyeVariant(i) {
+  eyeVariant = ((i % EYE_VARIANTS.length) + EYE_VARIANTS.length) % EYE_VARIANTS.length;
+  const v = EYE_VARIANTS[eyeVariant];
+  EYE_REST.vis = v.restVis; EYE_REST.lum = v.restLum; // le reste du preset (blinks lourds, immobilité) ne bouge pas
+}
+applyEyeVariant(0);
+
+const EYE_FLOOR_PX = 1.2; // plancher GLOBAL du point à l'écran — jamais sous le pixel, la sémantique
+                          // passe dans α + rythme. INACTIF à z55 (1.31 px > 1.2).
+
+// ─── FLASH DINOFLAGELLÉ (gabarit Widder & Case 1981) : onset asymétrique au réveil ─────────────
+// Le réveil actuel (ease doux) fait monter arousal en exponential-approach vers eComplete — lisible
+// de près, mais de loin le canal transitoire parafovéal (~19 Hz, haut gain) voit mieux un ONSET
+// rapide qu'un fondu. Le flash ajoute une crête RENDER-ONLY au moment du franchissement de seuil :
+// attaque ~2 frames (33 ms) → pic → déclin exponentiel ~200 ms, total ~250 ms. L'arousal et le
+// relais ne changent pas ; seul arEff voit le spike. Le résultat : un point qui « claque » puis se
+// pose à son eComplete. Toggle G — l'A/B avec l'ease seul tranche : le flash recrute-t-il mieux
+// le lointain, ou lit-il « réflexe mécanique » au lieu de « réveil vivant » ?
+const FLASH_ATTACK = 0.033; // s — montée (2 frames @ 60 FPS)
+const FLASH_DECAY  = 0.22;  // s — déclin exponentiel (~90 % en 200 ms, queue à ~300 ms)
+const FLASH_PEAK   = 1.0;   // overshoot d'arEff au pic (1.0 = étincelle pleine)
+let flashOn = true;          // toggle G
                                      // Scale linéairement vers 0 quand gain→1 (alert).
                                      // Logique : créature calme = drift erre/balaie le contour;
                                      // créature alerte = attraction velocity domine, drift suppressed.
@@ -238,7 +287,8 @@ function pointEdgeDist2(r0x, r0y, r1x, r1y, r2x, r2y) {
 // Étape 2 : les yeux vivent SUR la chair, pas sur un rail abstrait au centroïde.
 // Chaque œil a un paramètre s ∈ [0, 1] = position le long du périmètre. Le
 // rendu calcule à chaque frame la position correspondante sur le contour
-// déformé, puis pousse 18% vers le centroïde pour mettre l'œil DANS la chair.
+// déformé, puis pousse EYE_INSET (0.5 = mi-rayon) vers le centroïde pour
+// mettre l'œil DANS la chair.
 
 function precomputeArclength(poly) {
   const n = poly.n;
@@ -414,6 +464,8 @@ class Ensemble {
     poly.blinkT = Math.random() * 4; // s avant le prochain blink (phase désync par créature)
     poly.blinkP = -1;             // <0 = pas en blink ; 0..1 = excursion de vis
     poly._eyeVis = 1; poly._eyeLum = 1;
+    // Flash dinoflagellé (render-only, déclenché au franchissement de seuil du relais)
+    poly._flashT = -1; poly._flashEnv = 0; poly._arPrev = 0;
 
     poly.eyes = [];
     for (let i = 0; i < eyeCount; i++) {
@@ -894,9 +946,21 @@ class Ensemble {
 
       // ─── Point-œil PARAMÉTRIQUE : `arousal` pilote vis/lum/drift/jitter/blink ; `gazeWeight` = attention (orthogonal, géré ailleurs). ───
       const ar = poly.arousal !== undefined ? poly.arousal : 1;
-      const ep = eyePreset(ar);
       const dtE = (typeof deltaTime !== 'undefined' ? deltaTime : 16.7) / 1000;
       const fc = (typeof frameCount !== 'undefined' ? frameCount : 0);
+      // Flash dinoflagellé : enveloppe render-only (attaque rapide / déclin exponentiel)
+      if (poly._flashT >= 0) {
+        poly._flashT += dtE;
+        if (poly._flashT < FLASH_ATTACK) {
+          poly._flashEnv = FLASH_PEAK * (poly._flashT / FLASH_ATTACK); // montée linéaire rapide
+        } else {
+          const elapsed = poly._flashT - FLASH_ATTACK;
+          poly._flashEnv = FLASH_PEAK * Math.exp(-elapsed * 2.3 / FLASH_DECAY); // -ln(0.1)/FLASH_DECAY → 90% en 220 ms
+          if (poly._flashEnv < 0.03) { poly._flashT = -1; poly._flashEnv = 0; } // queue finie ~300 ms total
+        }
+      }
+      const arEff = Math.max(ar, poly._flashEnv || 0); // l'arousal de RENDU (relais lit poly.arousal, pas ça)
+      const ep = eyePreset(arEff);
       // (a) attraction vélocité (heading) — GATÉE par arousal : pas d'attraction au repos
       if (velMag > WANDER_VEL_THRESHOLD) {
         const targetS = ((Math.atan2(velY, velX) / (Math.PI * 2)) + 1) % 1;
@@ -1673,6 +1737,8 @@ function drawHelp() {
     { h: 'VUE' },
     { k: 'molette', d: 'zoom (ancré sur le curseur)' },
     { k: 'B', d: `vue debug / creature  (${viewMode})` },
+    { k: 'E', d: `variante du point-œil au repos  (${EYE_VARIANTS[eyeVariant].name})` },
+    { k: 'Q', d: `flash dinoflagellé au réveil — onset rapide ~250 ms  (${flashOn ? 'ON' : 'off'})` },
     { k: 'R', d: 'recharge la scène (recentre la vue)' },
     { k: 'Espace', d: `pause  (${paused ? 'EN PAUSE' : 'en cours'})` },
     { h: 'CONTACT (scène 5)' },
@@ -1837,8 +1903,11 @@ window.draw = function () {
         let relay = 0;
         for (let j = 0; j < cells.length; j++) if (j !== i && !cells[j]._isSwimmer && Math.hypot(cc[i].x - cc[j].x, cc[i].y - cc[j].y) < 1.15) relay = Math.max(relay, aSnap[j] * 0.82); // voisines en contact, couplage FAIBLE
         const target = Math.max(seed, relay) > (p.eThreshold || 0.3) ? (p.eComplete || 1) : 0;
-        p.arousal = (p.arousal || 0) + (target - (p.arousal || 0)) * Math.min(1, (p.eEase || 2) * dtR);
+        const arBefore = p.arousal || 0;
+        p.arousal = arBefore + (target - arBefore) * Math.min(1, (p.eEase || 2) * dtR);
         p.gazeWeight = p.arousal; // le regard suit l'éveil
+        // Flash dinoflagellé : détecte le FRANCHISSEMENT de seuil (dormante → éveillée)
+        if (flashOn && arBefore < 0.15 && p.arousal >= 0.15 && p._flashT < 0) p._flashT = 0;
       }
     }
 
@@ -2055,14 +2124,37 @@ window.draw = function () {
         const pos = eyePosition(poly, eye.s, arc, cen);
         colorMode(RGB);
         if (viewMode === 'creature') {
-          // Point-œil : blink/sommeil = FADE de présence (vis·lum), pas un squish de paupière
-          // (sous-pixel à cette échelle → scintillement, mode d'échec #5). Étincelle froide haut-contraste ;
-          // taille ∝ vis (le point se rétrécit ET s'éteint en se fermant).
-          const a = 235 * vis * lum;
+          // Point-œil — loi par VARIANTE (touche E) :
+          //  - hybrid (DÉFAUT) : dormante = fantôme α73 (étincelle transparente), éveillée =
+          //    braise wakeLum OPAQUE ; crossfade des deux rendus par arousal → le réveil
+          //    est une SOLIDIFICATION (le diffus se condense en point solide gris-bleu)
+          //  - color : alpha ← vis seul (ouvert = opaque), lum ← couleur braise→étincelle
+          //  - alpha : l'ancienne loi (lum dans l'alpha — le fantôme pur)
+          // Taille ∝ vis (le point se rétrécit en se fermant), plancher px optionnel.
+          // (Pas de squish de paupière : sous-pixel → scintillement, mode d'échec #5.)
+          const V = EYE_VARIANTS[eyeVariant];
+          const ar = Math.max(poly.arousal !== undefined ? poly.arousal : 1, poly._flashEnv || 0);
+          const a = V.law === 'color' ? 235 * vis
+                  : V.law === 'hybrid' ? 235 * vis * (lum + (1 - lum) * ar)
+                  : 235 * vis * lum;
           if (a > 3) {
             noStroke();
-            fill(220, 240, 255, a);
-            circle(pos.x, pos.y, EYE_DIAMETER * (0.45 + 0.55 * vis));
+            let d = EYE_DIAMETER * (0.45 + 0.55 * vis);
+            d = Math.max(d, (V.floorPx || EYE_FLOOR_PX) / SCALE); // plancher global (variante peut le relever)
+            if (V.law === 'color') {
+              fill(EYE_EMBER[0] + (EYE_SPARK[0] - EYE_EMBER[0]) * lum,
+                   EYE_EMBER[1] + (EYE_SPARK[1] - EYE_EMBER[1]) * lum,
+                   EYE_EMBER[2] + (EYE_SPARK[2] - EYE_EMBER[2]) * lum, a);
+            } else if (V.law === 'hybrid') {
+              // couleur : étincelle (dormante) → braise wakeLum (éveillée), pilotée par arousal
+              const cp = 1 + (V.wakeLum - 1) * ar;
+              fill(EYE_EMBER[0] + (EYE_SPARK[0] - EYE_EMBER[0]) * cp,
+                   EYE_EMBER[1] + (EYE_SPARK[1] - EYE_EMBER[1]) * cp,
+                   EYE_EMBER[2] + (EYE_SPARK[2] - EYE_EMBER[2]) * cp, a);
+            } else {
+              fill(220, 240, 255, a);
+            }
+            circle(pos.x, pos.y, d);
           }
         } else {
           noStroke();
@@ -2123,7 +2215,7 @@ window.draw = function () {
     `SCÈNES   [1] solo   [2] TRAVERSÉE   [4] aniso 1·2·4·8   [5] contact   [6] FRONDE   [8] APPEL   [9] COLONIE`,
     ``,
     `NAGEURS  ${obsScene === 'traverse' ? `portée seed ${travSeedR.toFixed(2)} S/D` : `amp ${obs.a.toFixed(2)} S/D`}    f ${obs.f.toFixed(1)} Hz H/J    aniso ${obs.aniso} K/L    mode [M] ${obs.mode}`,
-    `         [T] traînées ${obsTrails ? 'ON' : 'off'}    [B] vue ${viewMode}    [Espace] pause${paused ? ' ⏸' : ''}    [R] recharge    [?] aide`,
+    `         [T] traînées ${obsTrails ? 'ON' : 'off'}    [B] vue ${viewMode}    [E] œil-repos ${EYE_VARIANTS[eyeVariant].name}    [Q] flash-réveil ${flashOn ? 'ON' : 'off'}    [Espace] pause${paused ? ' ⏸' : ''}    [R] recharge    [?] aide`,
   ];
   if (swimLines.length) lines.push('', ...swimLines);
   if (obsScene === 'fronde') {
@@ -2265,6 +2357,8 @@ window.keyPressed = function () {
     return;
   }
   if (k === 't') { obsTrails = !obsTrails; if (obsTrails) for (const p of ensemble.polygons) p.trail = []; return; }
+  if (k === 'e') { applyEyeVariant(eyeVariant + 1); return; } // cycle la variante du point-œil au repos (loi-couleur vs ancienne)
+  if (k === 'q') { flashOn = !flashOn; return; } // toggle flash dinoflagellé au réveil (A/B : onset rapide vs ease doux)
   if (k === 'f') { if (obsScene === 'call') callFrozen = !callFrozen; return; } // fige/dégèle la lueur (rasoir source-fixe)
   if (k === 'v') { if (obsScene === 'colony' || obsScene === 'traverse') colonyFrozen = !colonyFrozen; return; } // fige les corps (garde le regard) → juger les yeux à 60 FPS (traverse : OFF = physique pleine ~0.5 FPS)
   if (k === 'w') { if ((obsScene === 'colony' || obsScene === 'traverse') && colonyPhase === 'awake') for (const p of ensemble.polygons) { if (!p._isSwimmer) { p.arousal = 0; p.gazeWeight = 0; } } return; } // reset la colonie au REPOS (traverse : rejoue le réveil sans relancer l'approche)
