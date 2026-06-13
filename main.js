@@ -261,6 +261,7 @@ const GAZE_RATE = 2.0;             // vitesse du regard (1/s) — approche expon
 let travSwimmer = null;            // scène traverse : LE nageur (la voyageuse) — seul corps en physique sous gel (le swap)
 let travSeedR = 3.5;               // scène traverse : portée du seed du relais (wu, réglable S/D) — « à quelle distance commence-t-elle à être vue »
                                    //   (le 1.6 de la scène 9 est calibré pour un curseur qui PLONGE : première cellule à ~0.3 wu de gap = zéro anticipation)
+let sizeSpread = 1.0;              // scène colony : amplitude de la POLYDISPERSITÉ de taille (dial O/P). 0 = mono r=0.5 ; 1 = r∈[0.42,0.60] (bornes du brief). Persiste au reload.
 const NOOP_CI = function () {};    // court-circuit de computeInteractions pendant le swap (cf. bloc substeps)
 
 // ─── Vector helpers (inline, no class overhead) ───
@@ -445,6 +446,7 @@ class Ensemble {
       verts.push({ x: cx + r * Math.cos(angle), y: cy + r * Math.sin(angle) });
     }
     const poly = new Polygon(verts);
+    poly.spawnR = r; // taille intrinsèque au spawn — lue par le relais (seuil radius-aware) et le rendu de l'œil (bauplan ∝ taille). La déformation foam ne la change pas.
 
     // Étape 2 — yeux ancrés par arclength, GROUPÉS sur une direction de face.
     // 2 yeux pour l'instant (variable count >2 reviendra avec un layout 2D).
@@ -1598,12 +1600,65 @@ function spawnMarked(cx, cy, m, a, label) {
 
 function polyCircularity(p) { const per = p.perimeter(); return per * per / (4 * Math.PI * Math.abs(p.area())); }
 
+// ─── PRNG déterministe, seedé par INDEX (1re infra reload-stable du projet) ───
+// hash entier (finaliseur Murmur3) → [0,1) stable par index, indépendant de N. La cellule #k
+// a le même tirage à chaque reload — c'est ce qui rend le rayon QUENCHED (pas un Math.random()
+// re-tiré). Tout le reste du projet est en Math.random() nu ; ceci est le premier trait stable.
+const COLONY_SEED = 1;             // banc bench-poly.js : SEED=1 validé (zéro fusion, footprint 38.9 ≈ mono)
+function hashU01(k, seed) {
+  let h = (Math.imul(k, 0x9E3779B1) ^ seed) >>> 0;
+  h = Math.imul(h ^ (h >>> 16), 0x85EBCA6B) >>> 0;
+  h = Math.imul(h ^ (h >>> 13), 0xC2B2AE35) >>> 0;
+  h = (h ^ (h >>> 16)) >>> 0;
+  return h / 4294967296;
+}
+// rayon QUENCHED de la cellule #k. Bornes du brief [0.42,0.60] à sizeSpread=1 ; spread=0 → 0.5 exact.
+// La taille porte l'IDENTITÉ STATIQUE (retrouve-la-cellule au gel, où tout timing de l'œil est mort) ;
+// la biographie reste l'axe FORME de la vision (rond→facetté), intacte. Banc : pas de fusion au spawn
+// sur la grille sp=1.0, ni instabilité, ni surcoût — même au-delà de [0.42,0.60] (jusqu'à ~2×).
+function colonyRadius(k) {
+  const rPoly = 0.42 + hashU01(k, COLONY_SEED) * (0.60 - 0.42);
+  return 0.5 + sizeSpread * (rPoly - 0.5);
+}
+// nombre de verts ∝ rayon → longueur d'arête ~constante quelle que soit la taille (le codebase scale
+// déjà : rim fronde 96 verts à r=2.0). Garde les PETITES cellules au-dessus de lmin (sinon remodel les
+// collapse) et les GROSSES assez lisses, sur toute la plage du dial. r=0.5 → 48 (baseline préservé).
+function colonyNVerts(r) { return Math.max(12, Math.min(96, Math.round(96 * r))); }
+
 // ─── Colonie : helpers partagés scène 9 (colony) / scène traversée ───
-function spawnColonyHex(N, sp) { // disque hex rempli, cellules SÉPARÉES au spawn (leçon scène 6 : zéro fusion de verts)
+function spawnColonyHex(N) { // disque hex rempli, cellules SÉPARÉES au spawn (leçon scène 6 : zéro fusion de verts)
+  // Rayons QUENCHED d'abord → r_max → PAS de grille = 2·r_max + GAP : même la PIRE paire (deux r_max
+  // voisines) spawne SÉPARÉE d'un gap ~0.1 (= le « 1.1 » qui marchait en mono r=0.5). Une grille FIGÉE
+  // (sp=1.0) ferait spawner les grosses cellules EN RECOUVREMENT → régime RÉPULSION, l'adhésion (bande
+  // de SÉPARATION h..drmax) ne peut pas engager la mousse [Léonard 06-13 : « elles spawnent les unes
+  // sur les autres »]. Le banc « ça settle sans exploser » était nécessaire mais PAS suffisant : il
+  // ratait que le recouvrement court-circuite la formation par adhésion. Le settling re-tasse le gap.
+  const radii = [];
+  for (let k = 0; k < N; k++) radii.push(colonyRadius(k));
+  const pitch = 2 * Math.max(...radii) + 0.1; // mono (r_max=0.5) → 1.1 ; spread 1 (r_max=0.60) → 1.30
   const pts = [];
-  for (let i = -5; i <= 5; i++) for (let j = -5; j <= 5; j++) { const x = (i + j / 2) * sp, y = j * sp * 0.866; pts.push({ x, y, d: x * x + y * y }); }
+  for (let i = -5; i <= 5; i++) for (let j = -5; j <= 5; j++) { const x = (i + j / 2) * pitch, y = j * pitch * 0.866; pts.push({ x, y, d: x * x + y * y }); }
   pts.sort((a, b) => a.d - b.d);             // les N plus proches du centre → disque hex rempli
-  for (let k = 0; k < N; k++) { ensemble.spawnCircle(pts[k].x, pts[k].y, 0.5, 48); const p = ensemble.polygons[k]; p.v0Factor = 1; p.DrFactor = 1; p.khFactor = 1; }
+  for (let k = 0; k < N; k++) { ensemble.spawnCircle(pts[k].x, pts[k].y, radii[k], colonyNVerts(radii[k])); const p = ensemble.polygons[k]; p.v0Factor = 1; p.DrFactor = 1; p.khFactor = 1; }
+}
+// Dial O/P (live) : ré-applique les rayons quenched (nouveau sizeSpread) EN PLACE. Scale les verts +
+// l'état de repos (l0 ∝ ratio, A0 ∝ ratio²) de chaque cellule par newR/spawnR autour de son centroïde :
+// la cellule est immédiatement à sa nouvelle taille-REPOS, donc la physique ne la fait pas rebondir —
+// elle re-négocie juste les contacts voisins (1-2 frames). Pas de re-formation 28 s ; forme-mousse gardée.
+function rescaleColony() {
+  let k = 0;
+  for (const poly of ensemble.polygons) {
+    if (poly._isSwimmer) continue;
+    const newR = colonyRadius(k); k++;
+    const ratio = newR / (poly.spawnR || 0.5);
+    if (Math.abs(ratio - 1) < 1e-6) continue;
+    const c = poly.centroid();
+    for (let i = 0; i < poly.n; i++) { poly.vx[i] = c.x + (poly.vx[i] - c.x) * ratio; poly.vy[i] = c.y + (poly.vy[i] - c.y) * ratio; }
+    for (let i = 0; i < poly.l0.length; i++) poly.l0[i] *= ratio;
+    poly.A0 *= ratio * ratio;
+    if (poly.l0_base) poly.l0_base = [...poly.l0]; // re-snapshot la base de modulation 3b
+    poly.spawnR = newR;
+  }
 }
 function colonyTemperament(p) { // hétérogénéité anti-ruche (par créature) → le réveil sera INÉGAL, pas une ola
   p.eThreshold = 0.18 + Math.random() * 0.38; // seuil de réveil (certaines résistent → cellules sautées)
@@ -1672,9 +1727,9 @@ function loadScene(name) {
     selectedIdx = 0;
     // perception → AXE de nage (jamais une force) : du désir lisible, pas un rayon-tracteur
   } else if (name === 'colony') {              // COLONIE : grappe adhérée par agrégation DOUCE (spawn séparé → traction → mousse)
-    const N = 50, sp = 1.0;                    // N = taille (dial ; ~28s de formation à 50, puis V → 60 FPS) ; sp=1.0 tangent → zéro fusion au spawn
+    const N = 50;                              // N = taille (dial ; ~28s de formation à 50, puis V → 60 FPS) ; pas de grille dérivé de r_max (spawn SÉPARÉ)
     SCALE = Math.round(110 * Math.sqrt(13 / N)); // auto-zoom pour que la grappe tienne (13→110, 50→56)
-    spawnColonyHex(N, sp);
+    spawnColonyHex(N);
     colonyPhase = 'settling'; colonySettle = 0; // agrégation douce en mousse ÉVEILLÉE (draggable)
     selectedIdx = 0;
   } else if (name === 'traverse') {            // LA TRAVERSÉE : le nageur de l'appel × la colonie en relais.
@@ -1685,7 +1740,7 @@ function loadScene(name) {
     // Colonie GELÉE par défaut : le swap (bloc substeps) fait nager le nageur seul à 60 FPS.
     SCALE = 55;
     if (window.COLONY_FOAM) { spawnColonyFromFoam(); colonyPhase = 'awake'; }
-    else { spawnColonyHex(50, 1.0); colonyPhase = 'settling'; colonySettle = 0; } // fallback : formation live (~28 s)
+    else { spawnColonyHex(50); colonyPhase = 'settling'; colonySettle = 0; } // fallback : formation live (~28 s)
     travSwimmer = spawnSwimmer(-8, 0, { mode: 'amoeboid', aniso: 4 });
     travSwimmer._callSeeker = true;            // réutilise le steering + le regard-sur-la-lueur de l'appel
     travSwimmer.gazeWeight = 1;                // attention au but : le track supprime le drift (fix 132b2b1)
@@ -1729,6 +1784,7 @@ function drawHelp() {
     { k: '9', d: 'COLONIE — repos ; curseur = voyageur (réveil en RELAIS) ; V fige 60 FPS ; W reset' },
     { h: 'NAGEURS (réglages live)' },
     { k: 'S  D', d: obsScene === 'traverse' ? `portée du seed — traversée  (${travSeedR.toFixed(2)} wu)` : `amplitude  (${obs.a.toFixed(2)})` },
+    { k: 'O  P', d: `polydispersité de taille — COLONIE (9)  (ampl ×${sizeSpread.toFixed(1)}${sizeSpread > 0 ? ` → r∈[${(0.5 + sizeSpread * (0.42 - 0.5)).toFixed(2)},${(0.5 + sizeSpread * (0.60 - 0.5)).toFixed(2)}]` : ' = mono'})` },
     { k: 'H  J', d: `fréquence  (${obs.f.toFixed(1)} Hz)` },
     { k: 'K  L', d: `anisotropie  (${obs.aniso})` },
     { k: 'M', d: `cycle mode de nage  (${obs.mode})` },
@@ -1901,7 +1957,7 @@ window.draw = function () {
         if (p._isSwimmer) continue; // la voyageuse ne se réveille pas elle-même (et ne relaie pas : exclue du scan j aussi)
         const seed = Math.max(0, 1 - Math.hypot(cc[i].x - tx, cc[i].y - ty) / seedR); // proximité au voyageur (l'amorce)
         let relay = 0;
-        for (let j = 0; j < cells.length; j++) if (j !== i && !cells[j]._isSwimmer && Math.hypot(cc[i].x - cc[j].x, cc[i].y - cc[j].y) < 1.15) relay = Math.max(relay, aSnap[j] * 0.82); // voisines en contact, couplage FAIBLE
+        for (let j = 0; j < cells.length; j++) if (j !== i && !cells[j]._isSwimmer && Math.hypot(cc[i].x - cc[j].x, cc[i].y - cc[j].y) < 1.15 * ((p.spawnR || 0.5) + (cells[j].spawnR || 0.5))) relay = Math.max(relay, aSnap[j] * 0.82); // voisines EN CONTACT, couplage FAIBLE — seuil RADIUS-AWARE (1.15 = 1.15·(0.5+0.5) ; sous polydispersité, le contact réel suit r_i+r_j, pas un 1.15 figé → la vague de réveil reste branchée au contact)
         const target = Math.max(seed, relay) > (p.eThreshold || 0.3) ? (p.eComplete || 1) : 0;
         const arBefore = p.arousal || 0;
         p.arousal = arBefore + (target - arBefore) * Math.min(1, (p.eEase || 2) * dtR);
@@ -2139,7 +2195,7 @@ window.draw = function () {
                   : 235 * vis * lum;
           if (a > 3) {
             noStroke();
-            let d = EYE_DIAMETER * (0.45 + 0.55 * vis);
+            let d = EYE_DIAMETER * ((poly.spawnR || 0.5) / 0.5) * (0.45 + 0.55 * vis); // œil ∝ taille du corps : ratio œil/corps CONSTANT = une seule espèce (un ratio variable lirait « autre espèce »). INTER_EYE (arclength) et EYE_INSET (fraction) scalent déjà gratuitement.
             d = Math.max(d, (V.floorPx || EYE_FLOOR_PX) / SCALE); // plancher global (variante peut le relever)
             if (V.law === 'color') {
               fill(EYE_EMBER[0] + (EYE_SPARK[0] - EYE_EMBER[0]) * lum,
@@ -2267,6 +2323,11 @@ window.draw = function () {
       `   gap au bord ${gap.toFixed(2)} wu   éveillées ${nAwake}/${nCells}   portée du seed ${travSeedR.toFixed(2)} wu (S/D)`,
       `   gel ${colonyFrozen ? 'ON (le swap : elle seule en physique, 60 FPS)' : 'OFF (physique pleine — lent)'} [V]   [W] rendort la colonie   [H/J] fréquence (itérer vite, juger à 1.0)`);
   }
+  if (obsScene === 'colony') {
+    lines.push('', `COLONIE — repos ; curseur = voyageur (réveil RELAIS) ; [V] fige 60 FPS ; [W] rendort`,
+      `   polydispersité de taille  ${sizeSpread > 0 ? `×${sizeSpread.toFixed(1)} → r∈[${(0.5 + sizeSpread * (0.42 - 0.5)).toFixed(2)},${(0.5 + sizeSpread * (0.60 - 0.5)).toFixed(2)}]` : 'OFF (mono r=0.50)'}  [O/P]   rayon quenched seedé par index (reload-stable)`,
+      `   test au socle gelé : choisis une cellule, détourne 10 s, retrouve-la — par la TAILLE seule.`);
+  }
   if (obsScene === 'contact') lines.push('', `contact : clic-G drag · clic-D PIN · flèches intent (F=${INTENT_FORCE}) · [=] spawn`);
   if (gridStats) lines.push('', gridStats);
   if (pairsStats) lines.push(pairsStats);
@@ -2347,6 +2408,8 @@ window.keyPressed = function () {
   // ─── Réglages live des nageurs (a/f communs ; aniso/mode écrasent le contraste de scène) ───
   if (k === 's') { if (obsScene === 'fronde') { frondeF = Math.max(0, frondeF - 15); } else if (obsScene === 'traverse') { travSeedR = Math.max(1.0, +(travSeedR - 0.25).toFixed(2)); } else { obs.a = Math.max(0.02, +(obs.a - 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude − / fronde drive − / traverse portée −
   if (k === 'd') { if (obsScene === 'fronde') { frondeF = Math.min(400, frondeF + 15); } else if (obsScene === 'traverse') { travSeedR = Math.min(8.0, +(travSeedR + 0.25).toFixed(2)); } else { obs.a = Math.min(0.40, +(obs.a + 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude + / fronde drive + / traverse portée +
+  if (k === 'o') { if (obsScene === 'colony') { sizeSpread = Math.max(0, +(sizeSpread - 0.1).toFixed(2)); rescaleColony(); } return; } // polydispersité de taille − (live, rescale en place)
+  if (k === 'p') { if (obsScene === 'colony') { sizeSpread = Math.min(5.0, +(sizeSpread + 0.1).toFixed(2)); rescaleColony(); } return; } // polydispersité de taille + (plafond 5.0 = r∈[0.10,1.00], vérifié sain au banc ; le vrai plafond est l'ŒIL : « une espèce » vs « un zoo »)
   if (k === 'h') { obs.f = Math.max(0.1, +(obs.f - 0.1).toFixed(1)); applyObsAF(); return; }   // fréquence −
   if (k === 'j') { obs.f = Math.min(2.0, +(obs.f + 0.1).toFixed(1)); applyObsAF(); return; }   // fréquence +
   if (k === 'k') { obs.aniso = Math.max(1, obs.aniso / 2); for (const p of ensemble.polygons) if (p.swim) p.swim.aniso = obs.aniso; return; }  // anisotropie −
