@@ -30,7 +30,9 @@ const REST   = process.env.REST   !== undefined ? Number(process.env.REST)   : 3
 const SEED   = process.env.SEED   !== undefined ? Number(process.env.SEED)    : 1;
 const N      = Number(process.env.N) || 50;
 const SCN    = (process.env.SCN || 'mono,fixed,prop').split(',').map(s => s.trim());
-const SETTLE_FRAMES = 20;            // = scène 9 (colonySettle 0..19 → awake)
+const SETTLE_FRAMES = Number(process.env.SFRAMES) || 20; // = scène 9 (colonySettle 0..19 → awake) ; SFRAMES pour tester un settling musclé
+const SETTLE_PULL   = Number(process.env.SPULL)   || 14; // frames de traction (= scène 9 : K=10 si f<14)
+const SETTLE_K      = process.env.SK !== undefined ? Number(process.env.SK) : 10; // force de traction du settling
 const FRAME_DT = CFG.substeps * CFG.dt;
 const R_LO = 0.42, R_HI = 0.60;      // bornes du brief
 
@@ -116,7 +118,7 @@ function run(mode) {
   const totalFrames = SETTLE_FRAMES + REST;
   const speedHist = []; // vitesse max par frame → vitesse de queue (= au repos ?)
   for (let f = 0; f < totalFrames; f++) {
-    const K = f < 14 ? 10 : 0;
+    const K = f < SETTLE_PULL ? SETTLE_K : 0;
     tick(e, K);
     // métriques de stabilité par frame
     const curC = e.polygons.map(centroid);
@@ -153,9 +155,19 @@ function run(mode) {
   let minCC = Infinity;
   for (let a = 0; a < cc.length; a++) for (let b = a + 1; b < cc.length; b++) { const d = Math.hypot(cc[a].x - cc[b].x, cc[a].y - cc[b].y); if (d < minCC) minCC = d; }
 
-  const mean = arr => arr.reduce((s, v) => s + v, 0) / arr.length;
+  const mean = arr => arr.length ? arr.reduce((s, v) => s + v, 0) / arr.length : 0;
+
+  // DIAGNOSTIC d'isolement : les cellules à 0 contact sont-elles PETITES (budget d'adhésion) et
+  // PÉRIPHÉRIQUES (sur-espacement par r_max) ? → discrimine artefact-de-spawn vs limite réelle.
+  const dist = i => Math.hypot(cc[i].x - comF.x, cc[i].y - comF.y);
+  const iso = cells.map((_, i) => i).filter(i => contacts[i] === 0);
+  const bonded = cells.map((_, i) => i).filter(i => contacts[i] > 0);
+  const isoMeanR = mean(iso.map(i => radii[i])), isoMeanDist = mean(iso.map(dist));
+  const bondedMeanR = mean(bonded.map(i => radii[i])), allMeanDist = mean(cells.map((_, i) => dist(i)));
+
   return {
     mode, sp, rMax, radii,
+    isoCount: iso.length, isoMeanR, isoMeanDist, bondedMeanR, allMeanDist,
     spawnMinGap: gap.minGap, spawnOverlap: gap.nOverlap, spawnWorst: gap.worst,
     exploded, explodeFrame, framesRun, nan, maxPos, maxSpeed: maxSpeedSeen, tailSpeed,
     areaRatioMin: Math.min(...areaRatio), areaRatioMean: mean(areaRatio), areaRatioMax: Math.max(...areaRatio),
@@ -207,6 +219,13 @@ console.log('  scénario | verts | ms/frame | footprint | aire cellules | packin
 for (const mode of SCN) {
   const r = results[mode];
   console.log(`  ${mode.padEnd(8)} | ${String(r.totalVerts).padStart(5)} (min/cell ${r.minCellVerts}) | ${r.msPerFrame.toFixed(0).padStart(7)}  | ${r.footprint.toFixed(2).padStart(6)}    | ${r.cellArea.toFixed(2).padStart(6)}        | ${r.packing.toFixed(3)}  | ${r.contactsMin}/${r.contactsMean.toFixed(1)}/${r.contactsMax}`);
+}
+
+console.log('\n— DIAGNOSTIC ISOLEMENT (cellules à 0 contact : petites ? périphériques ?) —');
+console.log('  scénario | isolées | r moy isolées | r moy bondées | dist-centre isolées vs moyenne');
+for (const mode of SCN) {
+  const r = results[mode];
+  console.log(`  ${mode.padEnd(8)} | ${String(r.isoCount).padStart(2)}/${N}   | ${r.isoMeanR.toFixed(3)}        | ${r.bondedMeanR.toFixed(3)}        | ${r.isoMeanDist.toFixed(2)} vs ${r.allMeanDist.toFixed(2)}  ${r.isoCount ? (r.isoMeanR < r.bondedMeanR * 0.85 ? '→ PETITES' : '') + (r.isoMeanDist > r.allMeanDist * 1.15 ? ' +PÉRIPHÉRIQUES' : '') : ''}`);
 }
 
 // Verdict densité : le packing final dépend-il de la grille de spawn ? (hypothèse : settling re-tasse)

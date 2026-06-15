@@ -1922,9 +1922,17 @@ window.draw = function () {
     // se stabilise à l'équilibre adhésion/répulsion (banc : ~27/48 contacts, vmax→0). Résultat : grappe
     // ÉVEILLÉE, calme et DRAGGABLE. Spawn séparé → zéro fusion de verts au spawn (leçon scène 6).
     if ((obsScene === 'colony' || obsScene === 'traverse') && colonyPhase === 'settling') {
-      const K = colonySettle < 14 ? 10 : 0;     // traction douce puis relâche (pas de sur-compression ni gel en plein rebond)
+      // traction SCALÉE par le spread : à haut spread les cellules spawnent plus loin (pitch ∝ r_max)
+      // et les PETITES, semées trop loin, s'isolent si on relâche trop tôt → pull plus fort ET plus long.
+      // Ancré sur deux points validés au banc (spread 1 : K=10/14f ; spread 4 : K=20/40f → 0 isolée).
+      // NB : ce settling (attraction GLOBALE au centre) est un SCAFFOLD de test — la vraie colonie se
+      // formera par ACCRÉTION PROGRESSIVE (créatures qui rejoignent le rim une à une), pas par un pull
+      // central instantané. L'écrasement des petites à haut spread est un artefact de ce raccourci.
+      const _sx = Math.max(0, sizeSpread - 1);
+      const sPull = Math.round(14 + _sx * 8.67), sK = 10 + _sx * 3.33;
+      const K = colonySettle < sPull ? sK : 0;  // traction puis relâche
       for (const poly of ensemble.polygons) { if (poly._isSwimmer) continue; const c = poly.centroid(); poly.intentX = -K * c.x; poly.intentY = -K * c.y; }
-      if (++colonySettle >= 20) {                // mousse formée + apaisée → grappe au REPOS
+      if (++colonySettle >= sPull + 6) {        // mousse formée + apaisée → grappe au REPOS
         for (const poly of ensemble.polygons) {
           if (poly._isSwimmer) continue;         // la voyageuse reste éveillée, pas une cellule
           poly.intentX = 0; poly.intentY = 0; poly.arousal = 0; poly.gazeWeight = 0;
