@@ -254,6 +254,8 @@ let frondeAnchor = { x: 0, y: 0 }; // centre du rim (ancrage) pour le drive orbi
 let frondeF = 40;                  // force du drive tangentiel (réglable S/D dans la scène fronde)
 let callGlow = { x: 4, y: -1 };    // position de la lueur (scène appel) — suit le curseur
 let callFrozen = false;            // 'f' (scène appel) fige la lueur → test du rasoir : source fixe
+let wedgeSpeed = 0.6;              // scène wedge : vitesse du pin mobile du corps (wu/s, réglable S/D) — lent = registre yearning (le débit sépare yearning/assertion)
+let recorder = null;              // CCapture (touche C) : enregistre frame-par-frame → vidéo fluide même à 0-1 FPS de calcul (découple calcul/lecture)
 let colonyPhase = '';              // scène colony : '' | 'settling' (agrégation) | 'awake'
 let colonySettle = 0;              // compteur de frames de la phase settling (agrégation scène colony)
 let colonyFrozen = false;          // scène colony (touche V) : fige les corps (skip physique) en gardant le regard → juger les yeux à 60 FPS
@@ -1681,6 +1683,35 @@ function spawnColonyFromFoam() { // mousse depuis le snapshot baked (colony-foam
   }
 }
 
+// ─── Scène wedge : tissu amorphe (recuit à cohésion préservée = genAnneal du banc bench-wedge.js) ───
+// Un hex serré CRISTALLISE (banc : ψ6≈0.98) → sous fendage il glisserait par plans, faux. Le RECUIT
+// (kick thermique adhésion-ON + trempe) le rend AMORPHE dense (banc : ψ6≈0.61). Substeps RÉDUITS (6,
+// pas 300) → un seul hitch invisible au load, comme spawnColonyFromFoam. Aucun CFG muté (adhésion ON).
+const WEDGE_SEED = 1, WEDGE_KICK = 4;
+function wedgeRng(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+function spawnWedgeTissue(N) {
+  // spread FIXE 0.5 (validé banc : r∈[0.46,0.54], ψ6 0.61 dense) — PAS le sizeSpread global (=1.0, sur-disperse → tissu lâche)
+  const radii = []; for (let k = 0; k < N; k++) radii.push(0.5 + 0.5 * (0.42 + hashU01(k, COLONY_SEED) * 0.18 - 0.5));
+  const pitch = 2 * Math.max(...radii) + 0.02; // SERRÉ (fenêtre d'adhésion) — pas le 2·r_max+0.1 de la colonie
+  const pts = [];
+  for (let i = -7; i <= 7; i++) for (let j = -7; j <= 7; j++) { const x = (i + j / 2) * pitch, y = j * pitch * 0.866; pts.push({ x, y, d: x * x + y * y }); }
+  pts.sort((a, b) => a.d - b.d);
+  for (let k = 0; k < N; k++) { ensemble.spawnCircle(pts[k].x, pts[k].y, radii[k], colonyNVerts(radii[k])); const p = ensemble.polygons[k]; p.v0Factor = 1; p.DrFactor = 1; p.khFactor = 1; }
+  const rng = wedgeRng(((WEDGE_SEED * 0x27D4EB2F) ^ (WEDGE_KICK * 0x9E3779B1)) >>> 0);
+  const SUB = CFG.substeps; // FIDÈLE au banc : le recuit a besoin de la PLEINE physique pour TASSER (SUB=6 laissait le tissu lâche). ~26 frames one-shot au load (hitch <1 s à 45 FPS).
+  for (let f = 0; f < 6; f++) { // phase CHAUDE : kick ré-injecté chaque frame, adhésion ON (densité tenue), pull doux
+    for (const p of ensemble.polygons) { const vx = (rng() * 2 - 1) * WEDGE_KICK, vy = (rng() * 2 - 1) * WEDGE_KICK; for (let i = 0; i < p.n; i++) { p.vvx[i] += vx; p.vvy[i] += vy; } }
+    for (const p of ensemble.polygons) { const c = p.centroid(); p.intentX = -8 * c.x; p.intentY = -8 * c.y; }
+    ensemble.updateWander(); for (let s = 0; s < SUB; s++) ensemble.step();
+  }
+  for (let f = 0; f < 20; f++) { // TREMPE + compaction (referme les lacunes du kick)
+    const K = f < 12 ? 9 : 0;
+    for (const p of ensemble.polygons) { const c = p.centroid(); p.intentX = -K * c.x; p.intentY = -K * c.y; }
+    ensemble.updateWander(); for (let s = 0; s < SUB; s++) ensemble.step();
+  }
+  for (const p of ensemble.polygons) { p.intentX = 0; p.intentY = 0; p.arousal = 0; p.gazeWeight = 0; } // YEUX DORMANTS (sinon arousal=1 du spawn)
+}
+
 function loadScene(name) {
   obsScene = name;
   ensemble = new Ensemble();
@@ -1747,6 +1778,35 @@ function loadScene(name) {
     callGlow = { x: 0, y: 0 };                 // la lueur EST la colonie — jamais le curseur ici
     colonyFrozen = true;                       // gel par défaut — V le lève (physique pleine ~0.5 FPS, pour l'arrivée)
     panX = Math.round(SCALE * 2);              // décale la vue : le vide de l'approche à gauche, la colonie à droite
+    selectedIdx = ensemble.polygons.length - 1;
+  } else if (name === 'wedge') {              // LE WEDGE HABITE : un corps regarde son but au-delà et s'insinue dans le tissu
+    SCALE = 85;
+    spawnWedgeTissue(37);                       // tissu amorphe DENSE (banc : coordAll 4.38, ψ6 0.61 — N=20 diluait par effet de bord) ; yeux dormants
+    const cents = ensemble.polygons.map(p => p.centroid());
+    let xcom = 0, ycom = 0, xmin = Infinity, xmax = -Infinity;
+    for (const c of cents) { xcom += c.x; ycom += c.y; if (c.x < xmin) xmin = c.x; if (c.x > xmax) xmax = c.x; }
+    xcom /= cents.length; ycom /= cents.length;
+    let Rmax = 0; for (const c of cents) Rmax = Math.max(Rmax, Math.hypot(c.x - xcom, c.y - ycom));
+    // APPUI = le RIM du tissu ancré (un cadre), SAUF un COULOIR horizontal central (porte d'entrée à
+    // gauche, de sortie à droite) où la voyageuse passe. Avant : TOUTE la moitié droite était pinnée
+    // → la voyageuse butait sur une cellule IMMOBILE (#7) et s'EMBOBINAIT (le pin pousse l'arrière,
+    // la répulsion bloque l'avant → auto-repliement → aire faussée → forme perdue). Maintenant le
+    // couloir est LIBRE de bout en bout, le tissu tenu par son pourtour (coins inclus) → elle fend
+    // sans buter sur une cellule figée, et le tissu ne part pas en bloc.
+    for (let i = 0; i < ensemble.polygons.length; i++) {
+      const p = ensemble.polygons[i]; p._tissue = true;
+      const dr = Math.hypot(cents[i].x - xcom, cents[i].y - ycom);
+      const corridor = Math.abs(cents[i].y - ycom) < 0.9; // le chemin horizontal de la voyageuse (y≈0)
+      if (dr > Rmax * 0.55 && !corridor) { p.pinned = true; p.pinX = cents[i].x; p.pinY = cents[i].y; }
+    }
+    ensemble.spawnCircle(xmin - 1.3, 0, 0.5, 48); // LE VOYAGEUR : corps modeste (distinct par le REGARD), SÉPARÉ du tissu (gap ~0.25 — zéro fusion au spawn, leçon scènes 6/9)
+    const body = ensemble.polygons[ensemble.polygons.length - 1];
+    body.v0Factor = 1; body.DrFactor = 1; body.khFactor = 1;
+    body._wedge = true; body._callSeeker = true; // _wedge : driven par le pin mobile ; _callSeeker : le regard se pose sur la lueur (réutilise l'appel)
+    body.arousal = 1; body.gazeWeight = 1;        // YEUX VIVANTS + attention serrée (contraste avec le tissu dormant)
+    const cb = body.centroid();
+    body.pinned = true; body.pinX = cb.x; body.pinY = cb.y; // DRIVE = pin mobile (poussée NORMALE au contact ; PAS l'intent, qui se projette tangentiel)
+    callGlow = { x: xmax + 1.5, y: 0 };           // la lueur : son but AU-DELÀ du tissu (il la regarde ET presse vers elle = le crossing appelé)
     selectedIdx = ensemble.polygons.length - 1;
   } else { // 'contact' — la scène historique (drag/pin/flèches)
     obsScene = 'contact';
@@ -1988,6 +2048,20 @@ window.draw = function () {
       }
     }
 
+    // Scène wedge — DRIVE : la cible du pin du corps avance LENTEMENT vers la lueur (son but au-delà).
+    // Pin = poussée NORMALE au contact (le corps FEND) ; PAS l'intent (projeté tangentiel → glisserait).
+    // Le DÉBIT (wedgeSpeed) sépare yearning (presse VERS) d'assertion (fonce CONTRE) — réglable S/D.
+    if (obsScene === 'wedge') {
+      const dtPin = CFG.substeps * CFG.dt;       // = 0.03 s/frame (incrément réel = wedgeSpeed × 0.03)
+      for (const poly of ensemble.polygons) {
+        if (!poly._wedge) continue;
+        const c = poly.centroid();
+        const a = Math.atan2(callGlow.y - c.y, callGlow.x - c.x);
+        poly.pinX += Math.cos(a) * wedgeSpeed * dtPin;
+        poly.pinY += Math.sin(a) * wedgeSpeed * dtPin;
+      }
+    }
+
     // Étape 3a — update wander state une fois par draw frame
     // (theta, gain, force vector, sFace slide, eye s propagation)
     ensemble.updateWander();
@@ -1995,7 +2069,7 @@ window.draw = function () {
     // Scène appel/traversée — APRÈS le wander : les yeux se posent sur la LUEUR (« desire emerges
     // in the looking »). Le regard regarde l'objet du désir, au lieu de suivre la vélocité bruitée
     // du stroke (qui wobble). En traversée : elle regarde la colonie pendant toute l'approche.
-    if (obsScene === 'call' || obsScene === 'traverse') {
+    if (obsScene === 'call' || obsScene === 'traverse' || obsScene === 'wedge') {
       for (const poly of ensemble.polygons) {
         if (!poly._callSeeker || !poly.eyes) continue;
         const c = poly.centroid();
@@ -2115,8 +2189,8 @@ window.draw = function () {
     }
   }
 
-  // La lueur (scène appel) : halo chaud au curseur, vers lequel la créature se nage.
-  if (obsScene === 'call') {
+  // La lueur (scène appel / wedge) : halo chaud, le but au-delà vers lequel la créature presse.
+  if (obsScene === 'call' || obsScene === 'wedge') {
     colorMode(RGB); noStroke();
     for (let r = 6; r >= 1; r--) { fill(255, 238, 175, 16); circle(callGlow.x, callGlow.y, r * 0.55); }
     fill(255, 250, 220, 235); circle(callGlow.x, callGlow.y, 0.13);
@@ -2145,9 +2219,17 @@ window.draw = function () {
       endShape();
     } else {
       // debug — bordure fine pour ne pas masquer les verts, verts en points, numéro au centre.
-      fill(hue, 30, 25, 120);
-      stroke(hue, 50, isSelected ? 90 : 60, 180);
-      strokeWeight(isSelected ? 1.2 / SCALE : 0.6 / SCALE);
+      // La VOYAGEUSE (_wedge) est rendue en ROUGE VIF — elle ET ses verts (gros) — pour la repérer
+      // instantanément dans les screenshots de géométrie (dont : ses verts pénètrent-ils une voisine ?).
+      const W = poly._wedge;
+      if (W) {
+        fill(0, 90, 50, 150);                                       // rouge sombre translucide (ne masque pas)
+        stroke(0, 100, 100, 255); strokeWeight(2.4 / SCALE);        // contour rouge VIF, épais
+      } else {
+        fill(hue, 30, 25, 120);
+        stroke(hue, 50, isSelected ? 90 : 60, 180);
+        strokeWeight(isSelected ? 1.2 / SCALE : 0.6 / SCALE);
+      }
 
       beginShape();
       for (let i = 0; i < n; i++) {
@@ -2156,9 +2238,12 @@ window.draw = function () {
       endShape(CLOSE);
 
       noStroke();
-      fill(hue, 40, 80, 200);
-      for (let i = 0; i < n; i++) {
-        circle(poly.vx[i], poly.vy[i], 4 / SCALE);
+      if (W) {
+        fill(0, 100, 100, 255);                                     // verts ROUGE VIF, GROS (2× les autres)
+        for (let i = 0; i < n; i++) circle(poly.vx[i], poly.vy[i], 8 / SCALE);
+      } else {
+        fill(hue, 40, 80, 200);
+        for (let i = 0; i < n; i++) circle(poly.vx[i], poly.vy[i], 4 / SCALE);
       }
 
       const c = poly.centroid();
@@ -2166,14 +2251,14 @@ window.draw = function () {
       noStroke();
       textSize(12 / SCALE);
       textAlign(CENTER, CENTER);
-      text(p + 1, c.x, c.y);
+      text(W ? 'V' : (p + 1), c.x, c.y);                            // 'V' = la voyageuse ; sinon le numéro
     }
 
     // ─── EYES (rendu dans les deux modes) ───
     // - debug : petit marqueur jaune pour voir où l'œil est ancré
     // - creature : œil rond blanc, écrase vertical quand blink, courbe asymétrique
     //   (fermeture rapide t² jusqu'à 0.35, ouverture lente 1-t(2-t) jusqu'à 1.0)
-    if (poly.eyes && poly.eyes.length > 0) {
+    if (poly.eyes && poly.eyes.length > 0 && viewMode === 'creature') { // yeux SEULEMENT en mode creature — en debug, géométrie pure (verts lisibles)
       const arc = precomputeArclength(poly);
       const cen = poly.centroid();
 
@@ -2229,14 +2314,25 @@ window.draw = function () {
       }
     }
 
-    // Marqueur PIN — anneau cyan au centroïde si épinglé (clic droit).
+    // Marqueur PIN — anneau cyan au centroïde si épinglé (clic droit ; autres scènes, les deux modes).
+    // En scène wedge : marqueur SUBTIL (petit anneau gris-bleu) sur le TISSU ancré seulement, et en
+    // mode DEBUG uniquement → on voit l'appui à l'analyse, sans polluer la vidéo creature (propre pour
+    // juger le tonal). La voyageuse (déjà rouge) n'en a pas.
     if (poly.pinned) {
       const cp = poly.centroid();
       colorMode(RGB);
       noFill();
-      stroke(120, 230, 255, 235);
-      strokeWeight(2 / SCALE);
-      circle(cp.x, cp.y, 22 / SCALE);
+      if (obsScene === 'wedge') {
+        if (poly._tissue && viewMode === 'debug') {
+          stroke(150, 170, 195, 95);
+          strokeWeight(0.8 / SCALE);
+          circle(cp.x, cp.y, 14 / SCALE);
+        }
+      } else {
+        stroke(120, 230, 255, 235);
+        strokeWeight(2 / SCALE);
+        circle(cp.x, cp.y, 22 / SCALE);
+      }
     }
   }
 
@@ -2340,9 +2436,10 @@ window.draw = function () {
   if (gridStats) lines.push('', gridStats);
   if (pairsStats) lines.push(pairsStats);
   let y = 10;
-  for (const line of lines) { text(line, 10, y); y += 14; }
+  if (!recorder) for (const line of lines) { text(line, 10, y); y += 14; } // HUD masqué pendant l'enregistrement → vidéo propre (pas de texte de debug qui lirait « démo technique »)
 
-  if (showHelp) drawHelp();
+  if (showHelp && !recorder) drawHelp();
+  if (recorder) recorder.capture(document.querySelector('canvas')); // 1 frame capturée par draw, assemblée à 30 FPS (découplé du wall-clock)
 };
 
 // ─── Interaction ───
@@ -2413,9 +2510,10 @@ window.keyPressed = function () {
   if (key === '6') { loadScene('fronde'); return; }
   if (key === '8') { loadScene('call'); return; }
   if (key === '9') { loadScene('colony'); return; }
+  if (key === '3') { loadScene('wedge'); return; }
   // ─── Réglages live des nageurs (a/f communs ; aniso/mode écrasent le contraste de scène) ───
-  if (k === 's') { if (obsScene === 'fronde') { frondeF = Math.max(0, frondeF - 15); } else if (obsScene === 'traverse') { travSeedR = Math.max(1.0, +(travSeedR - 0.25).toFixed(2)); } else { obs.a = Math.max(0.02, +(obs.a - 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude − / fronde drive − / traverse portée −
-  if (k === 'd') { if (obsScene === 'fronde') { frondeF = Math.min(400, frondeF + 15); } else if (obsScene === 'traverse') { travSeedR = Math.min(8.0, +(travSeedR + 0.25).toFixed(2)); } else { obs.a = Math.min(0.40, +(obs.a + 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude + / fronde drive + / traverse portée +
+  if (k === 's') { if (obsScene === 'fronde') { frondeF = Math.max(0, frondeF - 15); } else if (obsScene === 'traverse') { travSeedR = Math.max(1.0, +(travSeedR - 0.25).toFixed(2)); } else if (obsScene === 'wedge') { wedgeSpeed = Math.max(0.1, +(wedgeSpeed - 0.1).toFixed(2)); } else { obs.a = Math.max(0.02, +(obs.a - 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude − / fronde drive − / traverse portée − / wedge débit −
+  if (k === 'd') { if (obsScene === 'fronde') { frondeF = Math.min(400, frondeF + 15); } else if (obsScene === 'traverse') { travSeedR = Math.min(8.0, +(travSeedR + 0.25).toFixed(2)); } else if (obsScene === 'wedge') { wedgeSpeed = Math.min(4.0, +(wedgeSpeed + 0.1).toFixed(2)); } else { obs.a = Math.min(0.40, +(obs.a + 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude + / fronde drive + / traverse portée + / wedge débit +
   if (k === 'o') { if (obsScene === 'colony') { sizeSpread = Math.max(0, +(sizeSpread - 0.1).toFixed(2)); rescaleColony(); } return; } // polydispersité de taille − (live, rescale en place)
   if (k === 'p') { if (obsScene === 'colony') { sizeSpread = Math.min(5.0, +(sizeSpread + 0.1).toFixed(2)); rescaleColony(); } return; } // polydispersité de taille + (plafond 5.0 = r∈[0.10,1.00], vérifié sain au banc ; le vrai plafond est l'ŒIL : « une espèce » vs « un zoo »)
   if (k === 'h') { obs.f = Math.max(0.1, +(obs.f - 0.1).toFixed(1)); applyObsAF(); return; }   // fréquence −
@@ -2450,6 +2548,18 @@ window.keyPressed = function () {
   }
   if (k === 'b') {
     viewMode = (viewMode === 'creature') ? 'debug' : 'creature';
+    return;
+  }
+  if (k === 'c') { // ENREGISTREMENT : toggle. C démarre ; re-C stoppe + télécharge le .webm (lecture 30 FPS, fluide).
+    if (typeof CCapture === 'undefined') { console.warn('CCapture absent (vérifie index.html)'); return; }
+    if (!recorder) {
+      recorder = new CCapture({ format: 'webm', framerate: 30, name: 'wedge', verbose: false });
+      recorder.start();
+      console.log('● REC — chaque frame de draw est capturée (calcul lent OK). Re-appuie C pour stopper + sauver.');
+    } else {
+      recorder.stop(); recorder.save(); recorder = null; // télécharge wedge.webm
+      console.log('■ REC sauvé → wedge.webm (Téléchargements).');
+    }
     return;
   }
 };
