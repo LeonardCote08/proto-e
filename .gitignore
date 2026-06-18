@@ -1,0 +1,14 @@
+node_modules/
+dist/
+
+# Couche privée — locale uniquement, jamais poussée sur le repo public
+CLAUDE.md
+CLAUDE_Web.md
+documents/
+images/
+reference/
+
+# Sorties de travail
+*.png
+*.webm
+frames/
