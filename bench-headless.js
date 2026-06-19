@@ -91,7 +91,7 @@ if (SCENARIO === 'floor') {
 } else if (SCENARIO === 'corridor') {
   // Amas COMPLIANT : corridor dont seules les EXTRÉMITÉS sont ancrées (épingles), le MILIEU
   // est libre — bracé uniquement par adhésion à ses voisines. Le scaffold cède/se conforme
-  // localement sous A puis revient (conformance transitoire du brief). RIGID=1 → tout épinglé.
+  // localement sous A puis revient (conformance transitoire). RIGID=1 → tout épinglé.
   e.spawnCircle(-2.0, 0, 0.5, 48);   // A (0) dans le canal
   row(-1.02, -3.0, 3.0, 0.95);        // sol
   row( 1.02, -3.0, 3.0, 0.95);        // plafond → canal hauteur ~1.04

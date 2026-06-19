@@ -102,7 +102,7 @@ const INTER_EYE = 0.15;    // espacement arclength entre yeux voisins (~14° d'a
 const BG_R = 8, BG_G = 10, BG_B = 14; // dark by default. Bump pour éclaircir, ajoute du B pour bleuter, etc.
 
 // ─── Wander tuning (modifiables à la main) — étape 3a ───
-const WANDER_FORCE        = 0;     // 0 pour le banc Brique 0 (Web) : isoler l'intent clavier
+const WANDER_FORCE        = 0;     // 0 pour isoler l'intent clavier
                                    //   stable, pas le wander bruité. Pilote aux flèches
                                    //   (INTENT_FORCE=100). Re-bumper à 5 pour réactiver
                                    //   l'autonomie après le test.
@@ -130,7 +130,7 @@ const SFACE_DRIFT_RATE_CALM = 0.005; // drift Perlin de sFace par frame max QUAN
 // À l'échelle du point (quelques px) seule la DYNAMIQUE du point porte : présence/luminance (le
 // blink/sommeil = fade de vis, PAS une paupière sous-pixel), micro-jitter (plancher vivant), drift/track.
 // Valeurs = points de départ, à régler à l'œil.
-const EYE_REST  = { vis: 0.62, lum: 0.5, drift: 0.0, jitter: 0.5, blinkDur: 1.3, blinkGap: 9 };  // dim + fermetures RARES et lourdes + quasi-immobile. gap 2.6→9 (06-11) :
+const EYE_REST  = { vis: 0.62, lum: 0.5, drift: 0.0, jitter: 0.5, blinkDur: 1.3, blinkGap: 9 };  // dim + fermetures RARES et lourdes + quasi-immobile. gap élevé (9) :
                                                                                                   // le repos doit transitionner MOINS que l'éveil (grammaire duty-cycle), sinon
                                                                                                   // la colonie dézoomée lit « éveillée-calme » (1:20)
 const EYE_ALERT = { vis: 1.0,  lum: 1.0, drift: 1.0, jitter: 1.0, blinkDur: 0.22, blinkGap: 4.5 }; // plein + blink crisp + balayage — désormais PLUS actif que le repos (~2× les transitions)
@@ -139,15 +139,14 @@ function eyePreset(a) {
   return { vis: l('vis'), lum: l('lum'), drift: l('drift'), jitter: l('jitter'), blinkDur: l('blinkDur'), blinkGap: l('blinkGap') };
 }
 
-// ─── Le point-œil au repos : DEUX GRAMMAIRES en jugement (06-10 → 06-11, non tranché) ───
-// Loi 'alpha' (l'originale, le FANTÔME) : lum dans l'alpha → la présence elle-même respire.
-//   06-10 (côte-à-côte) : « fantomatique/malade ». 06-11 (en isolation) : « lit somnolente » —
-//   le côte-à-côte amplifiait ; l'œuvre est vue seule. MAIS son défaut objectif demeure :
-//   somnolente de PRÈS, morte de LOIN (1.3 px à 29 % < seuil périphérique à z55).
+// ─── Le point-œil au repos : loi 'hybrid' (les deux grammaires, une par état) ───
+// Loi 'alpha' (le FANTÔME) : lum dans l'alpha → la présence elle-même respire.
+//   « lit somnolente » vue seule, MAIS défaut objectif : somnolente de PRÈS, morte de LOIN
+//   (1.3 px à 29 % < seuil périphérique à z55).
 // Loi 'color' (la BRAISE) : alpha ← vis seul (ouvert = opaque), lum ← COULEUR (braise→étincelle).
 //   Endormie-vivante à toute distance, moins spectrale de près. Réveil = embrasement (vs
 //   apparition ex nihilo pour le fantôme — plus dramatique).
-// CHOIX LÉONARD 06-11 → loi 'hybrid' (DÉFAUT) : les deux grammaires, une par état.
+// 'hybrid' (DÉFAUT) combine les deux, une grammaire par état :
 //   Dormante = FANTÔME α73 (la transparence respire) ; éveillée = BRAISE .40 OPAQUE (point
 //   solide gris-bleu, pas l'étincelle pleine — moins étoilé à 50). Crossfade des deux rendus
 //   par `arousal` : le réveil = une SOLIDIFICATION (le scintillement diffus se condense).
@@ -188,7 +187,7 @@ let flashOn = true;          // toggle G
                                      // Scale linéairement vers 0 quand gain→1 (alert).
                                      // Logique : créature calme = drift erre/balaie le contour;
                                      // créature alerte = attraction velocity domine, drift suppressed.
-                                     // Réf Web : compense l'absence de multi-source attraction (Step 3a
+                                     // compense l'absence de multi-source attraction (Step 3a
                                      // n'a que la velocity comme signal — découplage via drift au calme).
 
 // ─── Step 3b — contact-as-rail tuning (modifiables à la main) ───
@@ -220,7 +219,7 @@ const USE_ABP_WANDER     = false;  // false = Reynolds (current), true = ABP dir
                                    //   ABP : direction = director angle, indépendant de velocity
 const DIRECTOR_DIFFUSION = 0.005;  // rad/frame max, rotational noise du director ABP.
                                    //   Persistence length ~ v₀ / Dr.
-                                   //   À 0.005 et v₀ ~0.3 wu/sec : τ_p ~ 1.5 sec (Web 1).
+                                   //   À 0.005 et v₀ ~0.3 wu/sec : τ_p ~ 1.5 sec (temps de persistance).
 
 // ─── Étape 1 — Quenched heterogeneity au spawn (modifiables à la main) ───
 // Chaque créature tire ses propres facteurs intrinsèques au spawn, brisant la
@@ -263,7 +262,7 @@ const GAZE_RATE = 2.0;             // vitesse du regard (1/s) — approche expon
 let travSwimmer = null;            // scène traverse : LE nageur (la voyageuse) — seul corps en physique sous gel (le swap)
 let travSeedR = 3.5;               // scène traverse : portée du seed du relais (wu, réglable S/D) — « à quelle distance commence-t-elle à être vue »
                                    //   (le 1.6 de la scène 9 est calibré pour un curseur qui PLONGE : première cellule à ~0.3 wu de gap = zéro anticipation)
-let sizeSpread = 1.0;              // scène colony : amplitude de la POLYDISPERSITÉ de taille (dial O/P). 0 = mono r=0.5 ; 1 = r∈[0.42,0.60] (bornes du brief). Persiste au reload.
+let sizeSpread = 1.0;              // scène colony : amplitude de la POLYDISPERSITÉ de taille (dial O/P). 0 = mono r=0.5 ; 1 = r∈[0.42,0.60]. Persiste au reload.
 const NOOP_CI = function () {};    // court-circuit de computeInteractions pendant le swap (cf. bloc substeps)
 
 // ─── Vector helpers (inline, no class overhead) ───
@@ -971,7 +970,7 @@ class Ensemble {
         let dS = targetS - poly.sFace; if (dS > 0.5) dS -= 1; if (dS < -0.5) dS += 1;
         poly.sFace = (poly.sFace + dS / SLIDE_DELAY * ar + 1) % 1;
       }
-      // (b) drift-BALAYAGE (le « scrute » ÉVEILLÉ) — gaté par arousal → ZÉRO au repos (Web : le balayage est l'éveil, pas le sommeil)
+      // (b) drift-BALAYAGE (le « scrute » ÉVEILLÉ) — gaté par arousal → ZÉRO au repos (le balayage est l'éveil, pas le sommeil)
       const gw = poly.gazeWeight || 0; // l'ATTENTION supprime le balayage + réduit le jitter (un œil qui FIXE ne scrute pas → pas de wobble qui combat le tracking)
       poly.sFace = (poly.sFace + (noise(fc * 0.012 + poly.driftSeed) - 0.5) * SFACE_DRIFT_RATE_CALM * ep.drift * (1 - gw) + 1) % 1;
       // (c) micro-jitter PLANCHER — toujours présent (un point parfaitement immobile lit mort)
@@ -1614,7 +1613,7 @@ function hashU01(k, seed) {
   h = (h ^ (h >>> 16)) >>> 0;
   return h / 4294967296;
 }
-// rayon QUENCHED de la cellule #k. Bornes du brief [0.42,0.60] à sizeSpread=1 ; spread=0 → 0.5 exact.
+// rayon QUENCHED de la cellule #k. Bornes [0.42,0.60] à sizeSpread=1 ; spread=0 → 0.5 exact.
 // La taille porte l'IDENTITÉ STATIQUE (retrouve-la-cellule au gel, où tout timing de l'œil est mort) ;
 // la biographie reste l'axe FORME de la vision (rond→facetté), intacte. Banc : pas de fusion au spawn
 // sur la grille sp=1.0, ni instabilité, ni surcoût — même au-delà de [0.42,0.60] (jusqu'à ~2×).
@@ -1632,8 +1631,8 @@ function spawnColonyHex(N) { // disque hex rempli, cellules SÉPARÉES au spawn 
   // Rayons QUENCHED d'abord → r_max → PAS de grille = 2·r_max + GAP : même la PIRE paire (deux r_max
   // voisines) spawne SÉPARÉE d'un gap ~0.1 (= le « 1.1 » qui marchait en mono r=0.5). Une grille FIGÉE
   // (sp=1.0) ferait spawner les grosses cellules EN RECOUVREMENT → régime RÉPULSION, l'adhésion (bande
-  // de SÉPARATION h..drmax) ne peut pas engager la mousse [Léonard 06-13 : « elles spawnent les unes
-  // sur les autres »]. Le banc « ça settle sans exploser » était nécessaire mais PAS suffisant : il
+  // de SÉPARATION h..drmax) ne peut pas engager la mousse (elles spawneraient les unes
+  // sur les autres). Le banc « ça settle sans exploser » était nécessaire mais PAS suffisant : il
   // ratait que le recouvrement court-circuite la formation par adhésion. Le settling re-tasse le gap.
   const radii = [];
   for (let k = 0; k < N; k++) radii.push(colonyRadius(k));

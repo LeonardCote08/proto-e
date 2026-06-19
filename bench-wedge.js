@@ -1,7 +1,7 @@
 // bench-wedge.js — BANC 1 du "wedge", ÉTAPE 1 : générer un tissu confluent AMORPHE.
 //
 // CONTEXTE. Le banc 1 doit mesurer le déblocage (unjamming) d'un tissu confluent via le
-// taux de transitions T1 vs le shape index. La critique adversariale (workflow 06-15) a
+// taux de transitions T1 vs le shape index. La critique adversariale a
 // prouvé au banc que la recette naïve (hex + polydispersité modérée + settling-pull) reste
 // un CRISTAL (ψ6≈0.977 ; seuil amorphe visé <0.7) — sous cisaillement un cristal glisse par
 // plans et le "taux T1" mesure une structure cristalline, pas un déblocage. PRÉREQUIS
@@ -57,12 +57,12 @@ function pointEdgeDist2(r0x, r0y, r1x, r1y, r2x, r2y) {
   const drx = bx - xit * ax, dry = by - xit * ay;
   return { dist2: drx * drx + dry * dry, xi };
 }
-const polyCircularity = p => { const per = p.perimeter(); return per * per / (4 * Math.PI * Math.abs(p.area())); }; // = main.js:1601
+const polyCircularity = p => { const per = p.perimeter(); return per * per / (4 * Math.PI * Math.abs(p.area())); }; // circularité, identique à main.js
 const shapeIndex = p => Math.sqrt(4 * Math.PI * polyCircularity(p));                                                // p0 = per/√A
 const centroid = p => { let x = 0, y = 0; for (let i = 0; i < p.n; i++) { x += p.vx[i]; y += p.vy[i]; } return { x: x / p.n, y: y / p.n }; };
 
-// ─── neighbors(e) : adjacence poly↔poly, clone FIDÈLE du scan de computeInteractions
-//     (main.js:754-778) SANS forces. buildBoxes() frais, même pick des 2 arêtes, même
+// ─── neighbors(e) : adjacence poly↔poly, clone FIDÈLE du scan de computeInteractions()
+//     de main.js, SANS forces. buildBoxes() frais, même pick des 2 arêtes, même
 //     prédicat xi<=1 && dist2<drmax². Champs vérifiés : boxes(Map), x0/y0/bs/Ny, entry {p,i}. ───
 function neighbors(e) {
   e.buildBoxes();
@@ -216,7 +216,7 @@ function genAnneal(n, spread, seed, kick, hot) {
   return { e, radii, pts, spawnGap: spawnMinGap(pts, radii) };
 }
 
-// ─── Génération en BANDE (transfert grappe→bande, vérif demandée par Web) ───
+// ─── Génération en BANDE (transfert grappe→bande) ───
 // Grille hex rectangulaire (nx large × ny haut). Rangées haut+bas pinnées = futurs plateaux
 // de cisaillement. Recuit de l'intérieur (kick + adhésion ON), murs maintenus. On mesure ψ6
 // du bulk INTÉRIEUR (exclut les murs) : l'amorphisation tient-elle dans une géométrie en bande ?
@@ -448,13 +448,13 @@ function runBody() {
 
 // MODE body2 : COMPARE plusieurs adhésions du corps (équi vs démouillé) sur le MÊME tissu
 // (même seed). Ajoute la PÉNÉTRATION RELATIVE (corps − com du bulk) pour distinguer le
-// fendage réel du déplacement-en-bloc. Le test discriminant de la prédiction de Web.
+// fendage réel du déplacement-en-bloc. Le test discriminant du fendage.
 function runBodyCompare() {
   const VWEDGE = process.env.VWEDGE !== undefined ? Number(process.env.VWEDGE) : 0.5;
   const NF = Number(process.env.NFRAMES) || 160;
   const SAMPLE = Number(process.env.SAMPLE) || 5;
   const KHLIST = (process.env.KHLIST || '1,0.3').split(',').map(Number);
-  console.log('=== proto-e — banc WEDGE : CORPS équi-adhésif vs démouillé (prédiction de Web) ===\n');
+  console.log('=== proto-e — banc WEDGE : CORPS équi-adhésif vs démouillé ===\n');
   console.log(`Config : N=${N} SEED=${SEED} C=${CFG.C} VWEDGE=${VWEDGE} NFRAMES=${NF} (pénétration cible ${(VWEDGE * NF * FRAME_DT).toFixed(1)} wu)`);
   console.log(`KHLIST = ${KHLIST.join(', ')} (1=équi-adhésif/mouillé attendu ; <1=démouillé/fend attendu)\n`);
   const rows = [];
@@ -500,7 +500,7 @@ function runBodyCompare() {
   if (rows.length >= 2) {
     const eq = rows.find(r => r.kh >= 0.99), de = rows.find(r => r.kh < 0.99);
     if (eq && de) {
-      console.log('\n— LECTURE (prédiction Web : démouillé reste distinct/compact, équi mouille/s\'étale) —');
+      console.log('\n— LECTURE (démouillé reste distinct/compact, équi mouille/s\'étale) —');
       console.log(`  mouillage par la FORME (le vrai signal) : équi ${eq.bodyCircF.toFixed(3)} vs démouillé ${de.bodyCircF.toFixed(3)}  ${eq.bodyCircF > de.bodyCircF + 0.02 ? '✓ équi s\'ÉTALE plus (mouille), démouillé reste COMPACT' : '≈ pas de différence de forme'}`);
       console.log(`  réarrangement (T1) : équi ${eq.cumT1} vs démouillé ${de.cumT1}`);
       console.log(`  pénétration relative : équi ${eq.penRel.toFixed(2)} vs démouillé ${de.penRel.toFixed(2)}`);

@@ -1,8 +1,8 @@
-// bench-poly.js — banc headless de POLYDISPERSITÉ (sous-objectif 1, brief 06-12).
+// bench-poly.js — banc headless de POLYDISPERSITÉ de taille.
 //
 // FIDÉLITÉ PAR CONSTRUCTION : importe le vrai Ensemble de main.js et reproduit la
-// scène 9 (colony) à l'identique — spawn hex de spawnColonyHex (1602-1606) + settling
-// de draw() (1868-1878 : traction intent = -K·centroïde, K=10 si f<14 sinon 0, 20
+// scène 9 (colony) à l'identique — spawn hex de spawnColonyHex() + settling
+// de draw() (traction intent = -K·centroïde, K=10 si f<14 sinon 0, 20
 // frames), ordre draw() : intent → updateWander() → step()×substeps. Seul ajout : le
 // rayon par cellule devient QUENCHED & SEEDÉ PAR INDEX (hash de k, reload-stable),
 // au lieu du 0.5 constant.
@@ -34,7 +34,7 @@ const SETTLE_FRAMES = Number(process.env.SFRAMES) || 20; // = scène 9 (colonySe
 const SETTLE_PULL   = Number(process.env.SPULL)   || 14; // frames de traction (= scène 9 : K=10 si f<14)
 const SETTLE_K      = process.env.SK !== undefined ? Number(process.env.SK) : 10; // force de traction du settling
 const FRAME_DT = CFG.substeps * CFG.dt;
-const R_LO = 0.42, R_HI = 0.60;      // bornes du brief
+const R_LO = 0.42, R_HI = 0.60;      // bornes de la plage de taille
 
 // ─── Rayon quenched, seedé par INDEX (reload-stable) ───
 // hash entier (finaliseur Murmur3) → [0,1) déterministe par cellule, indépendant de N.
