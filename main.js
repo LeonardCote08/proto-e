@@ -253,7 +253,7 @@ let frondeAnchor = { x: 0, y: 0 }; // centre du rim (ancrage) pour le drive orbi
 let frondeF = 40;                  // force du drive tangentiel (réglable S/D dans la scène fronde)
 let callGlow = { x: 4, y: -1 };    // position de la lueur (scène appel) — suit le curseur
 let callFrozen = false;            // 'f' (scène appel) fige la lueur → test du rasoir : source fixe
-let wedgeSpeed = 0.6;              // scène wedge : vitesse du pin mobile du corps (wu/s, réglable S/D) — lent = registre yearning (le débit sépare yearning/assertion)
+let wedgeSpeed = 0.1;              // scène wedge : DOUCEUR du pin de V (= pinK, réglable S/D ∈ [0.02,0.5]) — bas = registre lent/yearning façon scène 9 ; banc : 0.1 flue+serpente+couture (1 = réf banc, fonce ; hors plage S/D)
 let recorder = null;              // CCapture (touche C) : enregistre frame-par-frame → vidéo fluide même à 0-1 FPS de calcul (découple calcul/lecture)
 let colonyPhase = '';              // scène colony : '' | 'settling' (agrégation) | 'awake'
 let colonySettle = 0;              // compteur de frames de la phase settling (agrégation scène colony)
@@ -716,30 +716,52 @@ class Ensemble {
 
     const dndvDr = dot(dd.drx, dd.dry, dvx, dvy) / dd.dist2;
 
-    let daDr = -CFG.cc * dndvDr; // collision damping
+    const fDamp = -CFG.cc * dndvDr; // collision damping (normal)
+    let fElastic = 0;               // force normale ÉLASTIQUE (répulsion>0 / adhésion<0) — sert de CHARGE pour μ
 
     if (drAbs < CFG.h) {
-      daDr += CFG.kr * (CFG.h / drAbs - 1); // repulsion
+      fElastic = CFG.kr * (CFG.h / drAbs - 1); // repulsion
     } else if (p0 !== p1) {
       // Étape 1 — kh effectif = moyenne des khFactor des 2 créatures (heterogeneity)
       const khEff = CFG.kh * ((poly0.khFactor || 1) + (poly1.khFactor || 1)) / 2;
       if (drAbs < CFG.h + CFG.sh) {
-        daDr += khEff * (CFG.h / drAbs - 1); // adhesion hardening
+        fElastic = khEff * (CFG.h / drAbs - 1); // adhesion hardening
       } else {
-        daDr += khEff * CFG.sh / CFG.ss * (1 - this.drmax / drAbs); // adhesion softening
+        fElastic = khEff * CFG.sh / CFG.ss * (1 - this.drmax / drAbs); // adhesion softening
       }
     }
+    const daDr = fDamp + fElastic;
 
     const ax = daDr * dd.drx;
     const ay = daDr * dd.dry;
 
-    // distribute to involved vertices
+    // distribute normal to involved vertices
     poly0.vax[i0] += ax;
     poly0.vay[i0] += ay;
     poly1.vax[i1] += (xit - 1) * ax;
     poly1.vay[i1] += (xit - 1) * ay;
     poly1.vax[v2Idx] += -xit * ax;
     poly1.vay[v2Idx] += -xit * ay;
+
+    // ─── μ : friction de Coulomb TANGENTIELLE (CFG.mu=0 par défaut → no-op). Donne la TRACTION que
+    // l'adhésion (normale) ne donne pas : la nage mord le tissu au lieu de slosher — MAIS au banc la
+    // propulsion NETTE reste feeble + 0-couture sur tissu dense (porte-2 NON résolue ; μ est le levier,
+    // pas la solution). |friction| ≤ μ·|charge normale élastique|, opposée au glissement tangentiel,
+    // MÊME distribution barycentrique que la normale (Σforce=0), bornée à ~vt/dt (anti-emballement).
+    // Port de polyhoop.cpp friction de Coulomb.
+    if (CFG.mu > 0 && p0 !== p1 && fElastic !== 0) {
+      const inv = 1 / drAbs, nx = dd.drx * inv, ny = dd.dry * inv;
+      const dndv = dvx * nx + dvy * ny;
+      const vtx = dvx - dndv * nx, vty = dvy - dndv * ny, vt = Math.hypot(vtx, vty);
+      if (vt > 1e-9) {
+        const fN = Math.abs(fElastic) * drAbs;            // charge normale (en accel)
+        const fFric = Math.min(CFG.mu * fN, vt / CFG.dt); // Coulomb, borné anti-renversement
+        const ffx = -fFric * vtx / vt, ffy = -fFric * vty / vt;
+        poly0.vax[i0] += ffx; poly0.vay[i0] += ffy;
+        poly1.vax[i1] += (xit - 1) * ffx; poly1.vay[i1] += (xit - 1) * ffy;
+        poly1.vax[v2Idx] += -xit * ffx; poly1.vay[v2Idx] += -xit * ffy;
+      }
+    }
 
     // Étape 3a — flag inContact pour les verts impliqués dans une paire non-self.
     // Lu en début de frame suivante par updateWander pour le contact-as-stim.
@@ -1252,9 +1274,10 @@ class Ensemble {
       const c = poly.centroid();
       const dx = poly.pinX - c.x;
       const dy = poly.pinY - c.y;
+      const pk = poly.pinK !== undefined ? poly.pinK : 1; // raideur per-créature (V wedge = pin DOUX → registre lent ; défaut 1 = inchangé pour drag/ancres)
       for (let i = 0; i < poly.n; i++) {
-        poly.vax[i] += DRAG_STIFFNESS * dx - DRAG_DAMPING * poly.vvx[i];
-        poly.vay[i] += DRAG_STIFFNESS * dy - DRAG_DAMPING * poly.vvy[i];
+        poly.vax[i] += DRAG_STIFFNESS * pk * dx - DRAG_DAMPING * poly.vvx[i];
+        poly.vay[i] += DRAG_STIFFNESS * pk * dy - DRAG_DAMPING * poly.vvy[i];
       }
     }
 
@@ -1801,10 +1824,10 @@ function loadScene(name) {
     ensemble.spawnCircle(xmin - 1.3, 0, 0.5, 48); // LE VOYAGEUR : corps modeste (distinct par le REGARD), SÉPARÉ du tissu (gap ~0.25 — zéro fusion au spawn, leçon scènes 6/9)
     const body = ensemble.polygons[ensemble.polygons.length - 1];
     body.v0Factor = 1; body.DrFactor = 1; body.khFactor = 1;
-    body._wedge = true; body._callSeeker = true; // _wedge : driven par le pin mobile ; _callSeeker : le regard se pose sur la lueur (réutilise l'appel)
+    body._wedge = true; body._callSeeker = true; // _wedge : driven par le tracteur borné (cf. draw) ; _callSeeker : le regard se pose sur la lueur (réutilise l'appel)
     body.arousal = 1; body.gazeWeight = 1;        // YEUX VIVANTS + attention serrée (contraste avec le tissu dormant)
     const cb = body.centroid();
-    body.pinned = true; body.pinX = cb.x; body.pinY = cb.y; // DRIVE = pin mobile (poussée NORMALE au contact ; PAS l'intent, qui se projette tangentiel)
+    body.pinned = true; body.pinX = cb.x; body.pinY = cb.y; // pinned REQUIS : draw() pilote pinX/pinY chaque frame (cible = front de V vers la lueur) + pinK = douceur
     callGlow = { x: xmax + 1.5, y: 0 };           // la lueur : son but AU-DELÀ du tissu (il la regarde ET presse vers elle = le crossing appelé)
     selectedIdx = ensemble.polygons.length - 1;
   } else { // 'contact' — la scène historique (drag/pin/flèches)
@@ -2047,17 +2070,22 @@ window.draw = function () {
       }
     }
 
-    // Scène wedge — DRIVE : la cible du pin du corps avance LENTEMENT vers la lueur (son but au-delà).
-    // Pin = poussée NORMALE au contact (le corps FEND) ; PAS l'intent (projeté tangentiel → glisserait).
-    // Le DÉBIT (wedgeSpeed) sépare yearning (presse VERS) d'assertion (fonce CONTRE) — réglable S/D.
+    // Scène wedge — DRIVE = tracteur BORNÉ (pullstraight, validé banc) : la cible du pin suit le PROPRE
+    // FRONT de V vers la lueur (écart borné ~rayon → force MODESTE, pas un schedule qui marche). Émergent,
+    // sans rien peindre : l'allure VARIE avec le tissu (surge au mou, ralentit/cale au dense) et le corps
+    // mou SERPENTE en négociant (banc : déviation latérale ~1.25 wu) — pas le bulldozer-droit-vitesse-
+    // constante du pin-qui-marche. wedgeSpeed (S/D) = la DOUCEUR du pin de V (bas = lent/yearning façon scène 9).
     if (obsScene === 'wedge') {
-      const dtPin = CFG.substeps * CFG.dt;       // = 0.03 s/frame (incrément réel = wedgeSpeed × 0.03)
+      const LOOK = 0.1; // petit biais devant le front ; la PACE vient du pin DOUX (wedgeSpeed→pinK), pas du lookahead
       for (const poly of ensemble.polygons) {
         if (!poly._wedge) continue;
-        const c = poly.centroid();
-        const a = Math.atan2(callGlow.y - c.y, callGlow.x - c.x);
-        poly.pinX += Math.cos(a) * wedgeSpeed * dtPin;
-        poly.pinY += Math.sin(a) * wedgeSpeed * dtPin;
+        poly.pinK = wedgeSpeed; // DOUCEUR du pin = la pace (banc : ~0.1 flue progressivement + serpente + couture ; 1 = réf banc, fonce). S/D règle ∈ [0.02,0.5].
+        const n = poly.n; let cx = 0, cy = 0;
+        for (let i = 0; i < n; i++) { cx += poly.vx[i]; cy += poly.vy[i]; } cx /= n; cy /= n;
+        let lx = callGlow.x - cx, ly = callGlow.y - cy; const ll = Math.hypot(lx, ly) || 1; lx /= ll; ly /= ll;
+        let fb = 0, fp = -Infinity; // le vertex de FRONT (projection max vers la lueur)
+        for (let i = 0; i < n; i++) { const pr = (poly.vx[i] - cx) * lx + (poly.vy[i] - cy) * ly; if (pr > fp) { fp = pr; fb = i; } }
+        poly.pinX = poly.vx[fb] + lx * LOOK; poly.pinY = poly.vy[fb] + ly * LOOK; // cible bornée = front + lookahead
       }
     }
 
@@ -2511,8 +2539,8 @@ window.keyPressed = function () {
   if (key === '9') { loadScene('colony'); return; }
   if (key === '3') { loadScene('wedge'); return; }
   // ─── Réglages live des nageurs (a/f communs ; aniso/mode écrasent le contraste de scène) ───
-  if (k === 's') { if (obsScene === 'fronde') { frondeF = Math.max(0, frondeF - 15); } else if (obsScene === 'traverse') { travSeedR = Math.max(1.0, +(travSeedR - 0.25).toFixed(2)); } else if (obsScene === 'wedge') { wedgeSpeed = Math.max(0.1, +(wedgeSpeed - 0.1).toFixed(2)); } else { obs.a = Math.max(0.02, +(obs.a - 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude − / fronde drive − / traverse portée − / wedge débit −
-  if (k === 'd') { if (obsScene === 'fronde') { frondeF = Math.min(400, frondeF + 15); } else if (obsScene === 'traverse') { travSeedR = Math.min(8.0, +(travSeedR + 0.25).toFixed(2)); } else if (obsScene === 'wedge') { wedgeSpeed = Math.min(4.0, +(wedgeSpeed + 0.1).toFixed(2)); } else { obs.a = Math.min(0.40, +(obs.a + 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude + / fronde drive + / traverse portée + / wedge débit +
+  if (k === 's') { if (obsScene === 'fronde') { frondeF = Math.max(0, frondeF - 15); } else if (obsScene === 'traverse') { travSeedR = Math.max(1.0, +(travSeedR - 0.25).toFixed(2)); } else if (obsScene === 'wedge') { wedgeSpeed = Math.max(0.02, +(wedgeSpeed - 0.02).toFixed(2)); } else { obs.a = Math.max(0.02, +(obs.a - 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude − / fronde drive − / traverse portée − / wedge douceur − (plus lent)
+  if (k === 'd') { if (obsScene === 'fronde') { frondeF = Math.min(400, frondeF + 15); } else if (obsScene === 'traverse') { travSeedR = Math.min(8.0, +(travSeedR + 0.25).toFixed(2)); } else if (obsScene === 'wedge') { wedgeSpeed = Math.min(0.5, +(wedgeSpeed + 0.02).toFixed(2)); } else { obs.a = Math.min(0.40, +(obs.a + 0.02).toFixed(2)); applyObsAF(); } return; } // amplitude + / fronde drive + / traverse portée + / wedge douceur + (plus ferme)
   if (k === 'o') { if (obsScene === 'colony') { sizeSpread = Math.max(0, +(sizeSpread - 0.1).toFixed(2)); rescaleColony(); } return; } // polydispersité de taille − (live, rescale en place)
   if (k === 'p') { if (obsScene === 'colony') { sizeSpread = Math.min(5.0, +(sizeSpread + 0.1).toFixed(2)); rescaleColony(); } return; } // polydispersité de taille + (plafond 5.0 = r∈[0.10,1.00], vérifié sain au banc ; le vrai plafond est l'ŒIL : « une espèce » vs « un zoo »)
   if (k === 'h') { obs.f = Math.max(0.1, +(obs.f - 0.1).toFixed(1)); applyObsAF(); return; }   // fréquence −

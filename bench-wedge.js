@@ -18,6 +18,8 @@ global.noise = () => 0.5;
 global.frameCount = 0;
 
 const { CFG, Ensemble } = require('./main.js');
+if (process.env.C !== undefined) CFG.C = Number(process.env.C); // cadran de déblocage (circularity index ; C↓ → p0↑ → fluidifie)
+if (process.env.MU !== undefined) CFG.mu = Number(process.env.MU); // friction de Coulomb (traction tangentielle pour la nage-en-contact)
 
 const N       = Number(process.env.N) || 37;
 const SEED    = Number(process.env.SEED) || 1;
@@ -508,10 +510,78 @@ function runBodyCompare() {
   }
 }
 
+// ═══ MODE HAUL : V s'INSINUE au lieu d'etre poussee en bloc. DRIVE=pin (ref bulldozer, pousse
+// droit) | haul (intent tangentiel PUR — ripe dehors) | pullstraight (tracteur BORNE vers le
+// propre front de V → pace + meandre EMERGENTS : le gait de la scene wedge (a PINK~0.1, valide oeil) | swim
+// (auto-propulsion honnete mode-2+3 + μ — record porte-2 : feeble, 0-couture sur ce tissu dense).
+// Mesure : penetration RELATIVE + T1 (couture) + sillage + maxDev (le cap negocie-t-il ?). ═══
+
+function runHaul() {
+  const DRIVE = process.env.DRIVE || 'pullstraight';
+  const VWEDGE = process.env.VWEDGE !== undefined ? Number(process.env.VWEDGE) : 0.3;
+  const HAUL = process.env.HAUL !== undefined ? Number(process.env.HAUL) : 40;  // magnitude intent (DRIVE=haul)
+  const SWIMA = process.env.SWIMA !== undefined ? Number(process.env.SWIMA) : 0.18;   // amplitude de la nage (DRIVE=swim) — mode-2+3
+  const SWIMF = process.env.SWIMF !== undefined ? Number(process.env.SWIMF) : 0.5;    // fréquence de nage (Hz)
+  const SWIMANISO = process.env.SWIMANISO !== undefined ? Number(process.env.SWIMANISO) : 4; // anisotropie RFT (drag) de la nage
+  const PINK = process.env.PINK !== undefined ? Number(process.env.PINK) : 1; // raideur du pin de V (1 = raide d'origine ; 0.1 = la douceur de la scene wedge — flue+serpente+couture)
+  const NF = Number(process.env.NFRAMES) || 160, SAMPLE = Number(process.env.SAMPLE) || 4;
+  console.log(`=== proto-e — banc WEDGE : HALAGE (DRIVE=${DRIVE}) ===\n`);
+  console.log(`Config : N=${N} SEED=${SEED} C=${CFG.C} DRIVE=${DRIVE} MU=${CFG.mu} SWIMMODE=${process.env.SWIMMODE || 'amoeboid'} VWEDGE=${VWEDGE} NFRAMES=${NF}${process.env.NOTISSUE ? ' [VIDE/free-swim]' : ''}`);
+  let e; if (process.env.NOTISSUE) { e = new Ensemble(); e.spawnCircle(0, 0, 0.5, 48); } else { ({ e } = genAnneal(N, SPREAD, SEED, 4, 6)); }
+  const cents0 = e.polygons.map(centroid);
+  let xcom = 0, ycom = 0; for (const c of cents0) { xcom += c.x; ycom += c.y; } xcom /= cents0.length; ycom /= cents0.length;
+  let body = 0;
+  if (process.env.OUTWARD) { let bd = Infinity; for (let i = 0; i < e.polygons.length; i++) { const d = Math.hypot(cents0[i].x - xcom, cents0[i].y - ycom); if (d < bd) { bd = d; body = i; } } } // OUTWARD : V naît au CENTRE, se fraye vers le rim LIBRE (géométrie de la vision : intérieur→bord)
+  else { for (let i = 1; i < e.polygons.length; i++) if (cents0[i].x < cents0[body].x) body = i; } // INWARD : V au bord pousse vers l'intérieur confiné (géométrie d'origine)
+  const neigh0 = neighbors(e), bulk = bulkOf(neigh0, e.polygons.length);
+  const anchor = []; for (let i = 0; i < e.polygons.length; i++) { if (bulk.has(i) || i === body) continue; const farSide = process.env.OUTWARD ? (cents0[i].x < xcom) : (cents0[i].x > xcom); if (farSide) anchor.push(i); } // OUTWARD : ancre la périphérie GAUCHE → rim DROIT libre, les cellules devant V se déversent
+  for (const k of anchor) { e.polygons[k].pinned = true; e.polygons[k].pinX = cents0[k].x; e.polygons[k].pinY = cents0[k].y; }
+  const x0 = cents0[body].x, y0 = cents0[body].y;
+  const lure = { x: Math.max(...cents0.map(c => c.x)) + 1.5, y: ycom };
+  if (DRIVE === 'pin') { e.polygons[body].pinned = true; e.polygons[body].pinX = x0; e.polygons[body].pinY = y0; }
+  e.polygons[body].pinK = PINK; // raideur du pin de V (sweep de douceur)
+  if (DRIVE === 'swim') { e.polygons[body].swim = { mode: (process.env.SWIMMODE || 'amoeboid'), a2: SWIMA, a3: SWIMA, omega: 2 * Math.PI * SWIMF * CFG.dt, k: 1e4, kd: 2 * Math.sqrt(1e4), aniso: SWIMANISO, areaConserve: true, theta0: 0 }; } // V se NAGE elle-meme (pas de pin) ; mu lui donne la traction
+  console.log(`Corps #${body} ${process.env.OUTWARD ? '(CENTRE→rim libre, OUTWARD)' : '(bord→intérieur, inward)'} x=${x0.toFixed(2)} ; bulk=${bulk.size} ; appui=${anchor.length} ; lueur x=${lure.x.toFixed(2)}\n`);
+  const bulkArr = [...bulk], bulkComX = () => { let s = 0; for (const i of bulkArr) s += centroid(e.polygons[i]).x; return s / bulkArr.length; };
+  const bcx0 = bulkComX(), allYs = [], state = { activeSet: initActive(neighborsWithDist(e), bulk, e.drmax) };
+  let cumT1 = 0, maxDev = 0; const curve = [];
+  for (let f = 0; f < NF; f++) {
+    if (DRIVE === 'pin') { e.polygons[body].pinX += VWEDGE * FRAME_DT; }
+    else if (DRIVE === 'haul') { const cb = centroid(e.polygons[body]); let lxx = lure.x - cb.x, lyy = lure.y - cb.y, ln = Math.hypot(lxx, lyy) || 1; e.polygons[body].intentX = lxx / ln * HAUL; e.polygons[body].intentY = lyy / ln * HAUL; }
+    else if (DRIVE === 'swim') { const c = centroid(e.polygons[body]); e.polygons[body].swim.theta0 = Math.atan2(lure.y - c.y, lure.x - c.x) + Math.PI; } // oriente l'AXE de nage vers la lueur (steering, jamais une force)
+    else if (DRIVE === 'pullstraight') {  // TRACTEUR BORNE : la cible du pin suit le PROPRE front de V (vertex le plus avance vers la lueur) → pace + meandre EMERGENTS. Le gait de la scene wedge.
+      const V = e.polygons[body], nn = V.n; let cx = 0, cy = 0; for (let i = 0; i < nn; i++) { cx += V.vx[i]; cy += V.vy[i]; } cx /= nn; cy /= nn;
+      let lx = lure.x - cx, ly = lure.y - cy; const ln = Math.hypot(lx, ly) || 1; lx /= ln; ly /= ln;
+      let fb = 0, fp = -Infinity; for (let i = 0; i < nn; i++) { const pr = (V.vx[i] - cx) * lx + (V.vy[i] - cy) * ly; if (pr > fp) { fp = pr; fb = i; } }
+      e.polygons[body].pinned = true; e.polygons[body].pinX = V.vx[fb] + lx * 0.15; e.polygons[body].pinY = V.vy[fb] + ly * 0.15; }
+    e.updateWander(); for (let s = 0; s < CFG.substeps; s++) e.step(); global.frameCount++;
+    if (f % SAMPLE === SAMPLE - 1) {
+      const cb = centroid(e.polygons[body]), cents = e.polygons.map(centroid);
+      const r = trackerStep(neighborsWithDist(e), bulk, e, state, cents); cumT1 += r.formed + r.broken; allYs.push(...r.ys);
+      const dv = Math.abs(cb.y - y0); if (dv > maxDev) maxDev = dv; curve.push({ depth: cb.x - x0, cumT1 });
+    }
+    if (anyNaN(e) || maxPosMag(e) > 50) { console.log(`  ! instable frame ${f}`); break; }
+  }
+  const cbF = centroid(e.polygons[body]), penRel = (cbF.x - x0) - (bulkComX() - bcx0), last = curve[curve.length - 1] || { depth: 0 };
+  const neighF = neighbors(e); let behind = 0; if (neighF.get(body)) for (const nb of neighF.get(body)) if (centroid(e.polygons[nb]).x < cbF.x - 0.05) behind++;
+  const sy = (() => { const m = allYs.length ? allYs.reduce((s, v) => s + v, 0) / allYs.length : 0; return Math.sqrt(allYs.length ? allYs.reduce((s, v) => s + (v - m) ** 2, 0) / allYs.length : 0); })();
+  console.log('— TRAJECTOIRE —'); const stepN = Math.max(1, Math.floor(curve.length / 8));
+  for (let i = 0; i < curve.length; i += stepN) { console.log(`  profondeur=${curve[i].depth.toFixed(2)}  T1cum=${curve[i].cumT1}`); }
+  console.log(`\n— BILAN (DRIVE=${DRIVE}) —`);
+  console.log(`  profondeur finale : ${last.depth.toFixed(2)} wu`);
+  console.log(`  penetration RELATIVE : ${penRel.toFixed(2)} wu  ${penRel > last.depth * 0.5 ? "→ V TRAVERSE (s'insinue)" : '→ glisse/bloque (reste dehors ou pousse en bloc)'}`);
+  console.log(`  T1 induits : ${cumT1}  ${cumT1 > 12 ? '→ ouvre des joints (couture)' : cumT1 > 4 ? '→ rearrangement modere' : '→ surtout elastique'}`);
+  console.log(`  sigma_y T1 = ${sy.toFixed(2)}  ${sy > 0.5 ? '(diffus)' : '(localise sur le chemin)'}`);
+  console.log(`  deviation laterale max : ${maxDev.toFixed(2)} wu  ${maxDev > 0.3 ? '(le corps DEVIE — cap negocie)' : '(cap ~droit)'}`);
+  console.log(`  voisins derriere V : ${behind}  ${behind > 0 ? '→ sillage REFERME' : '→ sillage ouvert'}`);
+  console.log(`\n  LECTURE : ${penRel > last.depth * 0.5 && cumT1 > 8 ? "✓ V S'INSINUE en ouvrant des joints" : penRel < 0.3 ? 'V reste DEHORS / bloque' : 'partiel'}`);
+}
+
 // ─── Run ───
 if (process.env.MODE === 'shear') { runShear(); process.exit(0); }
 if (process.env.MODE === 'body') { runBody(); process.exit(0); }
 if (process.env.MODE === 'body2') { runBodyCompare(); process.exit(0); }
+if (process.env.MODE === 'haul') { runHaul(); process.exit(0); }
 console.log('=== proto-e — banc WEDGE étape 1 : GÉNÉRATION D\'UN TISSU AMORPHE ===\n');
 console.log(`Config : N=${N}  SEED=${SEED}  SPREAD=${SPREAD}  SETTLE=${SETTLE}  substeps=${CFG.substeps}  drmax=${(CFG.h + CFG.sh + CFG.ss).toFixed(3)}`);
 console.log(`Gate amorphe : ψ6 < 0.70  ET  coordNum stable ~5-6 (confluent, non dissous)\n`);
